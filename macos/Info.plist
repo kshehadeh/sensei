@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>dev.sensei.cli</string>
+    <key>CFBundleName</key><string>sensei</string>
+    <key>CFBundleVersion</key><string>0.1.0</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>NSMicrophoneUsageDescription</key><string>sensei records your microphone only when you run the record command with mic or both sources.</string>
+    <key>NSScreenCaptureUsageDescription</key><string>sensei uses macOS capture APIs to record system audio locally. It does not save screen images or video.</string>
+</dict></plist>

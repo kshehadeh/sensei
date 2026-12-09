@@ -1,0 +1,32 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Cargo.lock is committed: sensei is a binary, and builds use --locked.
+
+# Recordings and in-progress temporary files (.sensei-*.wav.part)
+*.wav
+*.wav.part
+
+# Profiling and debug artifacts
+*.profraw
+*.profdata
+*.dSYM/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Local environment
+.env
+.env.*

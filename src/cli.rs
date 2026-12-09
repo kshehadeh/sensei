@@ -1,0 +1,140 @@
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::{path::PathBuf, time::Duration};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "sensei",
+    version,
+    about = "Local media tools for macOS",
+    subcommand_required = true
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Record system playback, microphone input, or both to a WAV file
+    Record(RecordArgs),
+    /// List available microphone IDs and the default input
+    Devices,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Source {
+    Both,
+    System,
+    Mic,
+}
+
+impl Source {
+    pub fn system(self) -> bool {
+        self != Self::Mic
+    }
+    pub fn mic(self) -> bool {
+        self != Self::System
+    }
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Both => "system + microphone",
+            Self::System => "system",
+            Self::Mic => "microphone",
+        })
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct RecordArgs {
+    /// Sources to record (both are mixed into one stereo file)
+    #[arg(long, value_enum, default_value = "both")]
+    pub source: Source,
+    /// Destination WAV file; defaults to ~/Downloads/sensei-<timestamp>.wav
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    /// Microphone ID from `sensei devices`; otherwise use the default input
+    #[arg(long)]
+    pub input_device: Option<String>,
+    /// Stop after a duration, such as 30s, 5m, 1h, or 1m30s
+    #[arg(long, value_parser = parse_duration)]
+    pub duration: Option<Duration>,
+    /// Replace an existing output only after a recording has been finalized
+    #[arg(long)]
+    pub overwrite: bool,
+}
+
+pub fn parse_duration(value: &str) -> Result<Duration, String> {
+    let invalid =
+        || "Use a positive duration such as 30s, 5m, 1h, or 1m30s (maximum 6h)".to_string();
+    let mut rest = value;
+    let mut seconds = 0_u64;
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return Err(invalid());
+        }
+        let number = rest[..digits].parse::<u64>().map_err(|_| invalid())?;
+        rest = &rest[digits..];
+        let multiplier = match rest.as_bytes().first() {
+            Some(b's') => 1,
+            Some(b'm') => 60,
+            Some(b'h') => 3600,
+            _ => return Err(invalid()),
+        };
+        rest = &rest[1..];
+        seconds = seconds
+            .checked_add(number.checked_mul(multiplier).ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
+    }
+    if seconds == 0 || seconds > 6 * 3600 {
+        return Err(invalid());
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_duration_units_and_rejects_bad_values() {
+        for (text, seconds) in [
+            ("30s", 30),
+            ("5m", 300),
+            ("1h", 3600),
+            ("1m30s", 90),
+            ("6h", 21600),
+        ] {
+            assert_eq!(parse_duration(text).unwrap().as_secs(), seconds);
+        }
+        for text in [
+            "",
+            "0s",
+            "5",
+            "-1s",
+            "NaNs",
+            "1.5s",
+            "7h",
+            "9999999999999999999999h",
+            "1mé",
+        ] {
+            assert!(parse_duration(text).is_err(), "{text}");
+        }
+    }
+    #[test]
+    fn recording_defaults_and_flags() {
+        let Cli {
+            command: Command::Record(args),
+        } = Cli::try_parse_from(["sensei", "record"]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(args.source, Source::Both);
+        assert!(args.output.is_none());
+        assert!(!args.overwrite);
+        assert!(Cli::try_parse_from(["sensei", "record", "--source", "video"]).is_err());
+        assert!(Cli::try_parse_from(["sensei", "record", "--duration", "0s"]).is_err());
+    }
+}
