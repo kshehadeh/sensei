@@ -1,5 +1,8 @@
 use clap::Parser;
-use sensei::cli::{Cli, Command};
+use sensei::{
+    catalog::Catalog,
+    cli::{Cli, Command, KeyCommand},
+};
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
@@ -18,6 +21,12 @@ fn main() -> std::process::ExitCode {
             }
         }),
         Some(Command::Record(args)) => sensei::recorder::record(args),
+        Some(Command::Key { command }) => match command {
+            KeyCommand::Export { file } => Catalog::export_key(&file)
+                .map(|()| println!("Catalog key exported to {}", file.display())),
+            KeyCommand::Import { file, replace } => Catalog::import_key(&file, replace)
+                .map(|()| println!("Catalog key imported into the system credential store")),
+        },
         Some(Command::Update { check }) => sensei::update::run(check),
     };
     match result {

@@ -160,9 +160,22 @@ the destination for an individual recording.
 
 ### Recording catalog
 
-Sensei keeps its SQLite catalog at **`~/.config/sensei/sensei.db`**, including on
-macOS. SQLite is bundled; no database server or separate SQLite installation is
-required.
+Sensei keeps its catalog at **`~/.config/sensei/sensei.db`**. Bundled SQLCipher
+encrypts the database at rest, including paths, metadata, and transcripts. Audio
+files are stored separately and are not encrypted by Sensei.
+
+The catalog key is stored in macOS Keychain, Windows Credential Manager, or
+Linux Secret Service. On headless Linux without Secret Service, set
+`SENSEI_CATALOG_KEY` to a securely generated 32-byte key encoded as 64 hex
+characters before the first catalog open, and supply the same key on each run.
+Keep the original key when backing up or moving the catalog; the database
+cannot be recovered without it.
+
+Quit older Sensei instances before upgrading. On the first catalog open, Sensei
+automatically copies an existing plaintext catalog into an encrypted database,
+checks it, and replaces the original. Older Sensei versions cannot read the
+encrypted catalog. Any pre-existing backups or filesystem snapshots can still
+contain plaintext.
 
 - New CLI and TUI captures are cataloged after the WAV is saved, including
   recoverable partial recordings. A catalog failure reports the saved audio
@@ -187,6 +200,25 @@ timestamped text by recording. Future features should use their own
 command prefix. Schema changes are versioned and applied transactionally.
 Schema v2 adds an optional display name; v3 adds transcripts. Both preserve
 existing recordings and metadata.
+
+#### Back up or move the catalog key
+
+```sh
+sensei key export sensei-catalog.key
+sensei key import sensei-catalog.key
+```
+
+Close Sensei before copying `~/.config/sensei/sensei.db` to the destination,
+then import the key there. If the destination already has a different key,
+back up its key and catalog before replacing either. Use `key import --replace`
+to replace the stored key; the import still rejects a key that cannot unlock
+the encrypted catalog on disk.
+
+The export is an unencrypted key file. Anyone with the key and catalog can
+read the catalog, so keep the file in a private location and transfer it
+securely. Export refuses to overwrite an existing file. On headless Linux,
+you can use the contents of the export file as `SENSEI_CATALOG_KEY` instead
+of importing it into a credential store.
 
 The library and metadata editor are cross-platform. Starting audio capture still
 requires macOS 15 or newer; Linux and Windows report an unsupported-platform

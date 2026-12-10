@@ -419,7 +419,7 @@ mod tests {
     fn shared_capture_publishes_and_catalogs_complete_and_partial_wavs() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sensei.db");
-        let catalog = Catalog::open(&db).unwrap();
+        let catalog = Catalog::open_for_tests(&db).unwrap();
         for partial in [false, true] {
             let path = dir.path().join(if partial {
                 "partial.wav"
@@ -449,7 +449,7 @@ mod tests {
                     })
                 },
                 |path, date, source, partial| {
-                    let mut catalog = Catalog::open(&db)?;
+                    let mut catalog = Catalog::open_for_tests(&db)?;
                     let id = catalog.captured(path, date, &source.to_string(), partial, None)?;
                     Ok((catalog, id))
                 },

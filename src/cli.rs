@@ -25,11 +25,33 @@ pub enum Command {
     Record(RecordArgs),
     /// List available microphone IDs and the default input
     Devices,
+    /// Back up or restore the catalog encryption key
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
     /// Update Sensei to the latest stable release from GitHub
     Update {
         /// Check for a newer release without installing it
         #[arg(long)]
         check: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeyCommand {
+    /// Save the catalog key to a new file (the exported key is unencrypted)
+    Export {
+        /// File to create
+        file: PathBuf,
+    },
+    /// Restore a catalog key from a file into the system credential store
+    Import {
+        /// File previously written by key export
+        file: PathBuf,
+        /// Replace a different stored key after checking the local catalog
+        #[arg(long)]
+        replace: bool,
     },
 }
 

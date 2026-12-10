@@ -2,10 +2,11 @@ use crate::transcription::Segment;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{Connection, params};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
+
+mod encryption;
+
+const SCHEMA_VERSION: i64 = 3;
 
 pub struct Catalog(Connection);
 
@@ -29,19 +30,34 @@ impl Catalog {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .context("Cannot create Sensei configuration directory")?;
-        }
-        let mut connection = Connection::open(path).context("Cannot open Sensei catalog")?;
-        connection.busy_timeout(Duration::from_secs(5))?;
+        encryption::open_stored(path)
+    }
+
+    pub fn export_key(file: &Path) -> Result<()> {
+        encryption::export_key(file)
+    }
+
+    pub fn import_key(file: &Path, replace: bool) -> Result<()> {
+        encryption::restore_key(file, replace)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_for_tests(path: &Path) -> Result<Self> {
+        encryption::open(
+            path,
+            &path.with_extension("db.lock"),
+            |_| Ok([1; 32].into()),
+        )
+    }
+
+    fn from_connection(mut connection: Connection) -> Result<Self> {
         connection.pragma_update(None, "foreign_keys", true)?;
         // Serialize first-run migrations with other Sensei processes.
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = transaction.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            version <= 3,
+            version <= SCHEMA_VERSION,
             "This Sensei catalog requires a newer version of Sensei"
         );
         if version == 0 {
@@ -353,7 +369,7 @@ mod tests {
         wav(&dir.path().join("other.wav"));
         std::fs::write(dir.path().join("sensei-2026-12-09-143053.wav"), b"invalid").unwrap();
         let db = dir.path().join("config/sensei.db");
-        let mut catalog = Catalog::open(&db).unwrap();
+        let mut catalog = Catalog::open_for_tests(&db).unwrap();
         catalog.discover(dir.path()).unwrap();
         catalog.discover(dir.path()).unwrap();
         let rows = catalog.list().unwrap();
@@ -366,7 +382,7 @@ mod tests {
         assert!(catalog.set_metadata(id, "  ", "bad").is_err());
         drop(catalog);
         std::fs::remove_file(path).unwrap();
-        let catalog = Catalog::open(&db).unwrap();
+        let catalog = Catalog::open_for_tests(&db).unwrap();
         assert_eq!(
             catalog.metadata(id).unwrap(),
             vec![("project".into(), "two".into())]
@@ -381,7 +397,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("custom.wav");
         wav(&path);
-        let mut catalog = Catalog::open(&dir.path().join("sensei.db")).unwrap();
+        let mut catalog = Catalog::open_for_tests(&dir.path().join("sensei.db")).unwrap();
         let id = catalog.import(&path).unwrap();
         assert_eq!(catalog.import(&path).unwrap(), id);
         assert_eq!(catalog.list().unwrap()[0].date_basis, "filesystem estimate");
@@ -410,7 +426,7 @@ mod tests {
         assert_eq!(catalog.list().unwrap()[0].name.as_deref(), Some("Standup"));
         assert!(catalog.import(&dir.path().join("missing.wav")).is_err());
         catalog.0.pragma_update(None, "user_version", 4).unwrap();
-        assert!(Catalog::open(&dir.path().join("sensei.db")).is_err());
+        assert!(Catalog::open_for_tests(&dir.path().join("sensei.db")).is_err());
     }
 
     #[test]
@@ -436,7 +452,7 @@ mod tests {
             )
             .unwrap();
         drop(legacy);
-        let catalog = Catalog::open(&db).unwrap();
+        let catalog = Catalog::open_for_tests(&db).unwrap();
         let rows = catalog.list().unwrap();
         assert_eq!((rows[0].id, rows[0].name.as_deref()), (7, None));
         catalog.set_name(7, "  Weekly sync ").unwrap();
@@ -452,13 +468,93 @@ mod tests {
         assert!(catalog.metadata(7).unwrap().is_empty());
         drop(catalog);
         // Reopening an up-to-date catalog is a no-op.
-        Catalog::open(&db).unwrap();
+        Catalog::open_for_tests(&db).unwrap();
+    }
+
+    #[test]
+    fn plaintext_catalog_is_replaced_with_verified_encrypted_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sensei.db");
+        let audio = dir.path().join("audio.wav");
+        wav(&audio);
+        let mut legacy = Catalog::from_connection(Connection::open(&db).unwrap()).unwrap();
+        let mode: String = legacy
+            .0
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let id = legacy.import(&audio).unwrap();
+        let segments = [Segment {
+            start: 0.0,
+            end: 1.0,
+            text: "Private transcript".into(),
+        }];
+        legacy.save_transcript(id, &segments).unwrap();
+        legacy.set_name(id, "Private title").unwrap();
+        legacy.set_metadata(id, "speaker", "Alice").unwrap();
+        legacy
+            .0
+            .execute("UPDATE sqlite_sequence SET seq = 41", [])
+            .unwrap();
+        drop(legacy);
+
+        let mut catalog = Catalog::open_for_tests(&db).unwrap();
+        assert_eq!(catalog.transcript(id).unwrap(), segments);
+        assert_eq!(
+            catalog.list().unwrap()[0].name.as_deref(),
+            Some("Private title")
+        );
+        assert_eq!(catalog.metadata(id).unwrap()[0].1, "Alice");
+        let next_audio = dir.path().join("next.wav");
+        wav(&next_audio);
+        assert_eq!(catalog.import(&next_audio).unwrap(), 42);
+        drop(catalog);
+
+        let bytes = std::fs::read(&db).unwrap();
+        let transcript = b"Private transcript";
+        assert!(!bytes.starts_with(b"SQLite format 3\0"));
+        assert!(
+            !bytes
+                .windows(transcript.len())
+                .any(|window| window == transcript)
+        );
+        assert!(!db.with_extension("db-wal").exists());
+        assert!(!db.with_extension("db-shm").exists());
+        assert!(
+            encryption::open(&db, &db.with_extension("db.lock"), |encrypted| {
+                assert!(encrypted);
+                Ok([2; 32].into())
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&db).unwrap(), bytes);
+        assert_eq!(
+            Catalog::open_for_tests(&db)
+                .unwrap()
+                .transcript(id)
+                .unwrap(),
+            segments
+        );
+    }
+
+    #[test]
+    fn failed_encryption_migration_keeps_the_plaintext_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sensei.db");
+        let legacy = Connection::open(&db).unwrap();
+        legacy.pragma_update(None, "user_version", 4).unwrap();
+        drop(legacy);
+        let original = std::fs::read(&db).unwrap();
+
+        assert!(Catalog::open_for_tests(&db).is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
     fn metadata_is_scoped_to_recording() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = Catalog::open(&dir.path().join("sensei.db")).unwrap();
+        let mut catalog = Catalog::open_for_tests(&dir.path().join("sensei.db")).unwrap();
         let a = dir.path().join("a.wav");
         let b = dir.path().join("b.wav");
         wav(&a);

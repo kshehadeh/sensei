@@ -204,8 +204,9 @@ mod tests {
 
     fn render(width: u16, height: u16) -> String {
         let dir = tempfile::tempdir().unwrap();
-        let mut tab =
-            RecordingTab::for_tests(Catalog::open(&dir.path().join("sensei.db")).unwrap());
+        let mut tab = RecordingTab::for_tests(
+            Catalog::open_for_tests(&dir.path().join("sensei.db")).unwrap(),
+        );
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, &mut tab, 0)).unwrap();
         let buffer = terminal.backend().buffer();
@@ -237,8 +238,9 @@ mod tests {
     #[test]
     fn errors_use_the_footer_and_successes_use_a_toast() {
         let dir = tempfile::tempdir().unwrap();
-        let mut tab =
-            RecordingTab::for_tests(Catalog::open(&dir.path().join("sensei.db")).unwrap());
+        let mut tab = RecordingTab::for_tests(
+            Catalog::open_for_tests(&dir.path().join("sensei.db")).unwrap(),
+        );
         let screen = |tab: &mut RecordingTab| {
             let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
             terminal.draw(|frame| draw(frame, tab, 0)).unwrap();

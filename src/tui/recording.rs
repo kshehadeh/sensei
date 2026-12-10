@@ -1802,7 +1802,7 @@ mod tests {
 
     fn tab() -> (tempfile::TempDir, RecordingTab) {
         let dir = tempfile::tempdir().unwrap();
-        let catalog = Catalog::open(&dir.path().join("sensei.db")).unwrap();
+        let catalog = Catalog::open_for_tests(&dir.path().join("sensei.db")).unwrap();
         let mut tab = RecordingTab::with_catalog(catalog);
         tab.detect_mic = || Mic::Available("Test Mic".into());
         tab.start_session = |_| Session::spawn(|_, _| Ok(()));
