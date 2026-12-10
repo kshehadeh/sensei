@@ -18,6 +18,7 @@ fn main() -> std::process::ExitCode {
             }
         }),
         Some(Command::Record(args)) => sensei::recorder::record(args),
+        Some(Command::Update { check }) => sensei::update::run(check),
     };
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,

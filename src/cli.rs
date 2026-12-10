@@ -1,7 +1,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{path::PathBuf, time::Duration};
 
-const VERSION: &str = match option_env!("SENSEI_VERSION") {
+pub(crate) const VERSION: &str = match option_env!("SENSEI_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
 };
@@ -25,6 +25,12 @@ pub enum Command {
     Record(RecordArgs),
     /// List available microphone IDs and the default input
     Devices,
+    /// Update Sensei to the latest stable release from GitHub
+    Update {
+        /// Check for a newer release without installing it
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -120,6 +126,16 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["sensei", "devices"]).unwrap().command,
             Some(Command::Devices)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["sensei", "update"]).unwrap().command,
+            Some(Command::Update { check: false })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["sensei", "update", "--check"])
+                .unwrap()
+                .command,
+            Some(Command::Update { check: true })
         ));
         let cli = Cli::try_parse_from([
             "sensei",
