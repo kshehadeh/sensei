@@ -108,10 +108,7 @@ pub fn run(check_only: bool) -> Result<()> {
     match detect_installation(&executable)? {
         Installation::Homebrew { brew, kind } => {
             println!("Updating Sensei with Homebrew...");
-            run_installer(
-                Command::new(brew).args(["upgrade", kind, "sensei"]),
-                "Homebrew",
-            )?;
+            install_with_homebrew(&brew, kind, &latest)?;
         }
         Installation::Cargo(root) => {
             println!("Updating Sensei with Cargo...");
@@ -206,6 +203,40 @@ fn run_installer(command: &mut Command, installer: &str) -> Result<()> {
         .status()
         .with_context(|| format!("could not start {installer}"))?;
     ensure!(status.success(), "{installer} update failed ({status})");
+    Ok(())
+}
+
+fn install_with_homebrew(brew: &Path, kind: &str, latest: &Version) -> Result<()> {
+    // Homebrew can skip its automatic refresh when its local tap is still stale.
+    run_installer(
+        Command::new(brew).arg("update"),
+        "Homebrew metadata refresh",
+    )?;
+    run_installer(
+        Command::new(brew).args(["upgrade", kind, "sensei"]),
+        "Homebrew",
+    )?;
+
+    // An upgrade that has nothing to install can still exit successfully.
+    let output = Command::new(brew.with_file_name("sensei"))
+        .arg("--version")
+        .output()
+        .context("could not run the Homebrew-installed Sensei to verify the update")?;
+    ensure!(
+        output.status.success(),
+        "could not verify the Homebrew-installed Sensei version ({})",
+        output.status
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let installed = stdout
+        .trim()
+        .strip_prefix("sensei ")
+        .and_then(stable_version)
+        .context("could not read the Homebrew-installed Sensei version")?;
+    ensure!(
+        installed.cmp_precedence(latest) != Ordering::Less,
+        "Homebrew still has Sensei v{installed} installed; GitHub has v{latest}. Try again once Homebrew offers v{latest}."
+    );
     Ok(())
 }
 
@@ -409,6 +440,39 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn homebrew_update_refreshes_first_and_rejects_a_successful_no_op() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let brew = dir.path().join("brew");
+        let sensei = dir.path().join("sensei");
+        fs::write(
+            &brew,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+    'update') touch refreshed ;;
+    'upgrade --cask sensei') test -f refreshed ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::write(&sensei, "#!/bin/sh\necho sensei v0.2.0\n").unwrap();
+        for path in [&brew, &sensei] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let latest = Version::new(0, 2, 1);
+        let error = install_with_homebrew(&brew, "--cask", &latest).unwrap_err();
+        assert!(error.to_string().contains("still has Sensei v0.2.0"));
+
+        fs::write(sensei, "#!/bin/sh\necho sensei v0.2.1\n").unwrap();
+        install_with_homebrew(&brew, "--cask", &latest).unwrap();
     }
 
     #[test]

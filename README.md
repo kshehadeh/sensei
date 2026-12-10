@@ -42,8 +42,9 @@ Run `sensei update` to install a newer stable release from
 [GitHub](https://github.com/kshehadeh/sensei/releases), or `sensei update --check`
 to compare versions without installing anything.
 
-- For Homebrew installs, Sensei runs `brew upgrade` using the Homebrew that owns
-  the executable. The cask must be available in the tap.
+- For Homebrew installs, Sensei runs `brew update` and `brew upgrade` using
+  the Homebrew that owns the executable, then verifies the installed version.
+  The cask must be available in the tap.
 - For Cargo installs, Sensei rebuilds the published Git tag with Cargo in the
   same install root. This requires the Rust build tools listed above. On
   Windows, Cargo starts after Sensei exits so it can replace the executable.
