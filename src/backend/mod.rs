@@ -56,3 +56,10 @@ impl Capture {
         Ok(())
     }
 }
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
