@@ -135,7 +135,6 @@ Linux and Windows binaries build the CLI but **cannot record audio yet**.
 macOS binaries are Developer ID signed and notarized using the same
 GoReleaser/Quill approach as store, with a microphone entitlement. Releases
 include `checksums.txt` and update the `sensei` cask in `kshehadeh/homebrew-tap`.
-The private repository's release assets require GitHub access.
 
 Before releasing, add these repository secrets in
 [sensei's Actions settings](https://github.com/kshehadeh/sensei/settings/secrets/actions),
