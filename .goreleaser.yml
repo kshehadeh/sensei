@@ -1,0 +1,103 @@
+version: 2
+
+project_name: sensei
+
+# Swift bridge for ScreenCaptureKit only builds on a macOS host, so releases run
+# on macOS: Apple targets use Cargo, Linux uses Zig, and Windows uses MinGW.
+builds:
+  - id: sensei-macos
+    builder: rust
+    binary: sensei
+    tool: cargo
+    command: build
+    flags: [--release, --locked]
+    targets:
+      - aarch64-apple-darwin
+      - x86_64-apple-darwin
+    env:
+      - SENSEI_VERSION=v{{ .Version }}
+  - id: sensei-linux
+    builder: rust
+    binary: sensei
+    command: zigbuild
+    flags: [--release, --locked]
+    targets:
+      - x86_64-unknown-linux-gnu
+      - aarch64-unknown-linux-gnu
+    env:
+      - SENSEI_VERSION=v{{ .Version }}
+  - id: sensei-windows
+    builder: rust
+    binary: sensei
+    command: build
+    flags: [--release, --locked]
+    targets:
+      - x86_64-pc-windows-gnu
+    env:
+      - SENSEI_VERSION=v{{ .Version }}
+      - CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+      - CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
+      - CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++
+      - AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
+
+notarize:
+  macos:
+    - enabled: '{{ isEnvSet "MACOS_SIGN_P12" }}'
+      ids: [sensei-macos]
+      sign:
+        certificate: '{{ .Env.MACOS_SIGN_P12 }}'
+        password: '{{ .Env.MACOS_SIGN_PASSWORD }}'
+        # Hardened runtime blocks microphone input without this entitlement.
+        entitlements: ./macos/sensei.entitlements
+      notarize:
+        issuer_id: '{{ .Env.MACOS_NOTARY_ISSUER_ID }}'
+        key_id: '{{ .Env.MACOS_NOTARY_KEY_ID }}'
+        key: '{{ .Env.MACOS_NOTARY_KEY }}'
+        wait: true
+        timeout: 20m
+
+archives:
+  - id: macos
+    ids: [sensei-macos]
+    formats: [tar.gz]
+    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+    files:
+      - README.md
+  - id: other
+    ids: [sensei-linux, sensei-windows]
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+    files:
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+
+release:
+  github:
+    owner: kshehadeh
+    name: sensei
+  name_template: '{{ .Tag }}'
+
+homebrew_casks:
+  - name: sensei
+    ids: [macos]
+    binaries: [sensei]
+    homepage: https://github.com/kshehadeh/sensei
+    description: Record macOS system audio and microphone input to WAV from the command line
+    directory: Casks
+    commit_msg_template: 'sensei {{ .Tag }}'
+    skip_upload: auto
+    repository:
+      owner: kshehadeh
+      name: homebrew-tap
+      branch: main
+      git:
+        url: git@github.com:kshehadeh/homebrew-tap.git
+        private_key: '{{ .Env.HOMEBREW_TAP_DEPLOY_KEY }}'

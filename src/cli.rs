@@ -1,10 +1,15 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{path::PathBuf, time::Duration};
 
+const VERSION: &str = match option_env!("SENSEI_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Debug, Parser)]
 #[command(
     name = "sensei",
-    version,
+    version = VERSION,
     about = "Local media tools for macOS",
     subcommand_required = true
 )]

@@ -117,6 +117,74 @@ Live capture also needs manual permission and hardware checks:
 6. Unplug a selected microphone during recording and check the partial WAV.
 7. Repeat recording twice without `--output`; check distinct files in Downloads.
 
+## CI and releases
+
+GitHub Actions runs formatting, Clippy, tests, and a release build on macOS,
+Linux, and Windows for pushes to `main` and pull requests. A separate macOS job
+builds all five release targets with GoReleaser, without signing or publishing.
+
+Release tags (`vMAJOR.MINOR.PATCH`, on commits reachable from `main`) publish:
+
+| Platform | Architectures | Archive |
+| --- | --- | --- |
+| macOS 15+ | Apple Silicon, Intel | `.tar.gz` |
+| Linux | x86-64, ARM64 | `.tar.gz` |
+| Windows | x86-64 | `.zip` |
+
+Linux and Windows binaries build the CLI but **cannot record audio yet**.
+macOS binaries are Developer ID signed and notarized using the same
+GoReleaser/Quill approach as store, with a microphone entitlement. Releases
+include `checksums.txt` and update the `sensei` cask in `kshehadeh/homebrew-tap`.
+The private repository's release assets require GitHub access.
+
+Before releasing, add these repository secrets in
+[sensei's Actions settings](https://github.com/kshehadeh/sensei/settings/secrets/actions),
+using the same credential sources as store:
+
+- `MACOS_SIGN_P12`: base64-encoded Developer ID Application `.p12` certificate.
+- `MACOS_SIGN_PASSWORD`: password for that certificate.
+- `MACOS_NOTARY_KEY`: base64-encoded App Store Connect `.p8` API key.
+- `MACOS_NOTARY_KEY_ID`: API key ID.
+- `MACOS_NOTARY_ISSUER_ID`: issuer UUID.
+- `HOMEBREW_TAP_DEPLOY_KEY`: SSH private key with write access to the tap.
+
+The release workflow fails if any secret is missing, rather than publishing
+unsigned macOS binaries. Secrets from store are not automatically shared with
+sensei. Do not commit signing keys.
+
+For local release validation on macOS, use Rustup (not just Homebrew Rust),
+full Xcode with a macOS 15+ SDK and Swift libraries for both architectures, and:
+
+```sh
+brew install go-task goreleaser cmake zig cargo-zigbuild mingw-w64
+rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+rustup default stable
+# Adjust this path if Xcode is installed elsewhere:
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+task check release:check
+task release:snapshot
+```
+
+GoReleaser installs the Rust target libraries automatically. Apple targets use
+Cargo and Apple's Swift toolchain, Linux cross-builds use Zig, and Windows
+cross-builds use MinGW. Snapshot artifacts go into the ignored `dist/` directory.
+`sensei --version` reports the release tag (or Git version with `task build`).
+Command Line Tools alone can build the host architecture, but may omit the
+Intel Swift compatibility libraries required for the complete release.
+
+Once changes are committed and pushed, preview or publish from a clean `main`
+that matches `origin/main`:
+
+```sh
+task release:patch -- --dry-run
+task release:patch
+# Or: task release:minor / task release:major
+```
+
+The first release is `v0.1.0`; later releases increment the requested component.
+The non-dry-run commands create and push an annotated tag, triggering the signed
+GitHub release. They do not commit or push source changes.
+
 ## Platform boundary
 
 The CLI, file handling, decoding, resampling, and mixing are Rust. The macOS

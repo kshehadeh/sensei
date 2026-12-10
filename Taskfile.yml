@@ -1,0 +1,82 @@
+version: '3'
+
+silent: true
+
+vars:
+  VERSION:
+    sh: git describe --tags --match 'v[0-9]*' --always --dirty
+
+tasks:
+  default:
+    desc: List available tasks
+    cmds:
+      - task --list
+
+  fmt:
+    desc: Format Rust source
+    cmds:
+      - cargo fmt
+
+  fmt:check:
+    desc: Check Rust formatting without modifying files
+    cmds:
+      - cargo fmt --check
+
+  lint:
+    desc: Run Clippy with warnings as errors
+    cmds:
+      - cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    desc: Run all tests
+    cmds:
+      - cargo test --locked
+
+  build:
+    desc: Build target/release/sensei with its Git version
+    env:
+      SENSEI_VERSION: '{{.VERSION}}'
+    cmds:
+      - cargo build --release --locked
+
+  run:
+    desc: Build and run the CLI (task run -- record --duration 5s)
+    interactive: true
+    cmds:
+      - task: build
+      - ./target/release/sensei {{.CLI_ARGS}}
+
+  check:
+    desc: Run formatting, lint, tests, and release build
+    cmds:
+      - task: fmt:check
+      - task: lint
+      - task: test
+      - task: build
+
+  release:check:
+    desc: Validate GoReleaser configuration
+    cmds:
+      - goreleaser check
+
+  release:snapshot:
+    desc: Build release archives and checksums locally without publishing
+    cmds:
+      - task: check
+      - task: release:check
+      - goreleaser release --snapshot --clean --skip=publish --timeout=45m
+
+  release:patch:
+    desc: Validate, increment the patch version, tag, and push (or pass -- --dry-run)
+    cmds:
+      - bash scripts/release.sh patch {{.CLI_ARGS}}
+
+  release:minor:
+    desc: Validate, increment the minor version, tag, and push (or pass -- --dry-run)
+    cmds:
+      - bash scripts/release.sh minor {{.CLI_ARGS}}
+
+  release:major:
+    desc: Validate, increment the major version, tag, and push (or pass -- --dry-run)
+    cmds:
+      - bash scripts/release.sh major {{.CLI_ARGS}}
