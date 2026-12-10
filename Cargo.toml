@@ -1,12 +1,13 @@
 [package]
 name = "sensei"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.87"
 description = "Local media tools, starting with macOS system audio and microphone recording"
 
 [dependencies]
 anyhow = "1"
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }

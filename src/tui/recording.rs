@@ -138,6 +138,7 @@ pub struct RecordingTab {
     transcription: Option<(i64, Job)>,
     transcription_status: String,
     live_preview: Option<String>,
+    clipboard: Option<arboard::Clipboard>,
 }
 
 impl RecordingTab {
@@ -182,6 +183,7 @@ impl RecordingTab {
             transcription: None,
             transcription_status: String::new(),
             live_preview: None,
+            clipboard: None,
         }
     }
 
@@ -441,8 +443,10 @@ impl RecordingTab {
     pub fn should_exit(&self) -> bool {
         self.exit
     }
-    pub fn notice(&self) -> Option<&Notice> {
-        self.notice.as_ref()
+    pub fn footer_notice(&self) -> Option<&Notice> {
+        self.notice.as_ref().filter(|notice| {
+            !notice.is_toast() || matches!(self.modal, Some(Modal::Transcript { .. }))
+        })
     }
     pub fn request_quit(&mut self) {
         if self.session.is_some() {
@@ -642,6 +646,15 @@ impl RecordingTab {
                     KeyCode::PageUp => scroll.saturating_sub(8),
                     KeyCode::Home => 0,
                     KeyCode::End => u16::MAX,
+                    KeyCode::Char('c') if key.modifiers.is_empty() => {
+                        match self.copy_transcript(&segments) {
+                            Ok(()) => self.notify(Tone::Success, "Transcript copied to clipboard"),
+                            Err(error) => {
+                                self.notify(Tone::Error, format!("Cannot copy transcript: {error}"))
+                            }
+                        }
+                        scroll
+                    }
                     _ => scroll,
                 };
                 self.modal = Some(Modal::Transcript { segments, scroll });
@@ -845,7 +858,11 @@ impl RecordingTab {
             Some(Modal::Quit) => (vec![("y", "stop & quit"), ("n", "keep recording")], vec![]),
             Some(Modal::Help) => (vec![], vec![("esc", "close")]),
             Some(Modal::Transcript { .. }) => (
-                vec![("↑↓", "scroll"), ("PgUp/PgDn", "page")],
+                vec![
+                    ("c", "copy transcript"),
+                    ("↑↓", "scroll"),
+                    ("PgUp/PgDn", "page"),
+                ],
                 vec![("esc", "close")],
             ),
             None => {
@@ -966,7 +983,11 @@ impl RecordingTab {
             self.draw_list(frame, list, 0);
             self.draw_details(frame, details, Borders::TOP);
         }
-        if let Some(notice) = self.notice.as_ref().filter(|notice| notice.is_toast()) {
+        if let Some(notice) = self
+            .notice
+            .as_ref()
+            .filter(|_| self.footer_notice().is_none())
+        {
             widgets::toast(frame, area, notice);
         }
         if let Some(modal) = &mut self.modal {
@@ -1271,8 +1292,7 @@ impl RecordingTab {
                 let lines = segments
                     .iter()
                     .flat_map(|segment| {
-                        let timestamp =
-                            format!("{}–{} ", duration(segment.start), duration(segment.end));
+                        let timestamp = segment_timestamp(segment);
                         segment.text.lines().enumerate().map(move |(index, line)| {
                             let stamp = if index == 0 { timestamp.as_str() } else { "" };
                             Line::from(vec![
@@ -1291,6 +1311,28 @@ impl RecordingTab {
             }
         }
     }
+
+    fn copy_transcript(&mut self, segments: &[Segment]) -> Result<()> {
+        // On Linux the clipboard handle must stay alive to serve paste requests.
+        let clipboard = match &mut self.clipboard {
+            Some(clipboard) => clipboard,
+            None => self.clipboard.insert(arboard::Clipboard::new()?),
+        };
+        clipboard.set_text(transcript_text(segments))?;
+        Ok(())
+    }
+}
+
+fn segment_timestamp(segment: &Segment) -> String {
+    format!("{}–{} ", duration(segment.start), duration(segment.end))
+}
+
+fn transcript_text(segments: &[Segment]) -> String {
+    segments
+        .iter()
+        .map(|segment| format!("{}{}", segment_timestamp(segment), segment.text))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn selection_bar(active: bool) -> Span<'static> {
@@ -1586,6 +1628,7 @@ fn help_lines() -> Vec<Line<'static>> {
         row("i", "Import a WAV by path"),
         row("r", "Refresh library"),
         row("t", "Transcribe or view selected recording"),
+        row("c", "Copy the full transcript while viewing it"),
         row("e", "Rename selected recording"),
         row("d  Delete", "Move selected recording to Trash"),
         Line::default(),
@@ -1953,6 +1996,26 @@ mod tests {
             snapshot(&mut tab, 100, 30).contains("00:00:01.000–00:00:03.000 Saved in the catalog.")
         );
         assert!(tab.transcription.is_none());
+    }
+
+    #[test]
+    fn transcript_copy_text_preserves_timestamps_and_multiline_unicode() {
+        let segments = [
+            Segment {
+                start: 1.0,
+                end: 3.0,
+                text: "First line\nالعربية 🎙️".into(),
+            },
+            Segment {
+                start: 4.0,
+                end: 5.0,
+                text: "Last line".into(),
+            },
+        ];
+        assert_eq!(
+            transcript_text(&segments),
+            "00:00:01.000–00:00:03.000 First line\nالعربية 🎙️\n00:00:04.000–00:00:05.000 Last line"
+        );
     }
 
     #[test]

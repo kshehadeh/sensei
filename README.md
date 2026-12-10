@@ -94,6 +94,7 @@ monochrome theme that uses bold, dim, and reverse video instead.
 | x | Dismiss a recording failure banner |
 | a | Add or update a custom metadata key/value pair on the selected recording |
 | t | Transcribe the selected WAV or view its saved transcript |
+| c | Copy the full timestamped transcript while viewing it |
 | i | Import a WAV by path (no copy or move) |
 | r | Refresh library: discover recordings in the recordings folder |
 | PgUp / PgDn | Scroll recording details |
@@ -125,7 +126,8 @@ capture starts or a pending stop can finish.
 
 Select a saved or imported WAV and press `t` to transcribe it with Apple's
 on-device Speech framework. When it finishes, press `t` again to open the
-timestamped transcript. Use the arrow keys or PgUp/PgDn to scroll.
+timestamped transcript. Use the arrow keys or PgUp/PgDn to scroll. Press `c`
+to copy the entire timestamped transcript to the system clipboard.
 
 Live transcription is off by default. In the new-recording source picker
 (`n`), press `t` before starting to enable it for that recording. The preview

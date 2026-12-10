@@ -108,8 +108,7 @@ fn draw(frame: &mut Frame, recording: &mut RecordingTab, selected_tab: usize) {
     }
     let content_width = area.width.saturating_sub(4);
     let notice_height = recording
-        .notice()
-        .filter(|notice| !notice.is_toast())
+        .footer_notice()
         .map_or(0, |notice| notice.height(content_width));
     let [header, _, body, footer] = Layout::vertical([
         Constraint::Length(2),
@@ -158,7 +157,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, recording: &RecordingTab) {
     frame.render_widget(block, area);
     let [notice_area, hints_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-    if let Some(notice) = recording.notice().filter(|notice| !notice.is_toast()) {
+    if let Some(notice) = recording.footer_notice() {
         frame.render_widget(
             Paragraph::new(notice.line()).wrap(Wrap { trim: false }),
             notice_area,
