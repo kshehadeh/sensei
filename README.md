@@ -77,6 +77,7 @@ monochrome theme that uses bold, dim, and reverse video instead.
 | s | Stop capture and finalize the WAV |
 | x | Dismiss a recording failure banner |
 | a | Add or update a custom metadata key/value pair on the selected recording |
+| t | Transcribe the selected WAV or view its saved transcript |
 | i | Import a WAV by path (no copy or move) |
 | r | Refresh library: discover recordings in the recordings folder |
 | PgUp / PgDn | Scroll recording details |
@@ -103,6 +104,24 @@ limit. Use the CLI flags below for a custom device, path, or duration. Capture
 runs independently of rendering, so browsing and annotation remain available
 while recording. macOS permission prompts may still require a response before
 capture starts or a pending stop can finish.
+
+### Transcription
+
+Select a saved or imported WAV and press `t` to transcribe it with Apple's
+on-device Speech framework. When it finishes, press `t` again to open the
+timestamped transcript. Use the arrow keys or PgUp/PgDn to scroll.
+
+Live transcription is off by default. In the new-recording source picker
+(`n`), press `t` before starting to enable it for that recording. The preview
+updates during capture, and the finalized transcript is saved with the
+recording. If transcription fails, you can try again on the saved WAV.
+
+Transcription needs macOS 26 or later, a supported Mac, and an Apple speech
+model for your preferred system language. The first request may download that
+model; audio is processed on-device. Sensei shows why the action is disabled
+when Apple transcription is unavailable. Saved transcripts remain readable
+without the service. Builds made with a macOS SDK older than 26 disable
+transcription.
 
 ### Recordings folder
 
@@ -137,16 +156,18 @@ required.
 - Older default-named files use their filename's local timestamp. Other imports
   use the filesystem creation time, or modification time if unavailable, labeled
   **filesystem estimate**. Imported source and completion status are unknown.
-- Missing files remain listed with their metadata. Importing a moved file creates
+- Missing files remain listed with their metadata and transcripts. Importing a moved file creates
   a separate catalog entry; Sensei does not guess file identity across moves.
 - A successful `sensei record --overwrite` replaces the catalog identity and
-  clears annotations belonging to the old audio. Failed starts leave it intact.
+  clears annotations and transcripts belonging to the old audio. Failed starts leave it intact.
 
 Feature-owned tables use the CLI command name as their prefix:
 `record_recordings` stores recording facts and `record_metadata` stores custom
-text key/value pairs, unique per recording. Future features should use their own
+text key/value pairs, unique per recording. `record_transcript_segments` stores
+timestamped text by recording. Future features should use their own
 command prefix. Schema changes are versioned and applied transactionally.
-Schema v2 adds an optional display name and preserves existing recordings and metadata.
+Schema v2 adds an optional display name; v3 adds transcripts. Both preserve
+existing recordings and metadata.
 
 The library and metadata editor are cross-platform. Starting audio capture still
 requires macOS 15 or newer; Linux and Windows report an unsupported-platform
@@ -160,6 +181,7 @@ sensei record
 sensei record --source system
 sensei record --source mic
 sensei record --duration 5m
+sensei record --live-transcription
 sensei record --name "Weekly standup"
 sensei record --duration 1m30s --output ~/Desktop/session.wav
 sensei devices
@@ -171,6 +193,9 @@ sensei record --output session.wav --overwrite
 - Default filename: `sensei-YYYY-MM-DD-HHMMSS.wav`, using your local time,
   in the [recordings folder](#recordings-folder).
 - `--name` sets an optional catalog display name without changing the file name.
+- `--live-transcription` opts into transcription for this capture. Preview text
+  goes to interactive stderr; open the recording in the workspace to view the
+  saved transcript.
 - Timestamp collisions get a numeric suffix, never overwrite another recording.
 - `--output` accepts an absolute or relative `.wav` path. Its parent must exist.
 - Ctrl+C or SIGTERM stops capture, drains queued audio, and finalizes the WAV.
@@ -315,5 +340,5 @@ backend uses `screencapturekit` bindings, which build their own Swift bridge to
 Apple's framework. Windows and Linux capture backends are not implemented.
 Their CLI entry points return an explicit unsupported-platform error.
 
-Image repair, compressed formats, separate tracks, transcription, and background
+Image repair, compressed formats, separate tracks, speaker labeling, and background
 recording are outside this MVP.

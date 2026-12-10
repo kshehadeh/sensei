@@ -7,6 +7,7 @@ use crate::{
     catalog::{Catalog, Recording},
     cli::{RecordArgs, Source},
     recorder::Event,
+    transcription::{self, Job, Segment},
 };
 use anyhow::Result;
 use chrono::{DateTime, Local};
@@ -20,7 +21,7 @@ use ratatui::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::TryRecvError,
+    sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant},
 };
 
@@ -67,6 +68,7 @@ enum Modal {
         mic: Mic,
         name: String,
         name_focus: bool,
+        live_transcription: bool,
     },
     Rename {
         id: i64,
@@ -78,6 +80,10 @@ enum Modal {
         name: String,
     },
     Import(String),
+    Transcript {
+        segments: Vec<Segment>,
+        scroll: u16,
+    },
     Edit {
         id: i64,
         key: String,
@@ -126,12 +132,19 @@ pub struct RecordingTab {
     detect_mic: fn() -> Mic,
     trash: fn(&Path) -> Result<()>,
     start_session: fn(RecordArgs) -> Session,
+    speech_check: Option<Receiver<Result<()>>>,
+    speech_unavailable: Option<String>,
+    has_transcript: bool,
+    transcription: Option<(i64, Job)>,
+    transcription_status: String,
+    live_preview: Option<String>,
 }
 
 impl RecordingTab {
     pub fn new() -> Result<Self> {
         let mut tab = Self::with_catalog(Catalog::open_default()?);
         tab.refresh(true)?;
+        tab.speech_check = Some(transcription::check());
         Ok(tab)
     }
 
@@ -163,6 +176,12 @@ impl RecordingTab {
             detect_mic,
             trash: crate::backend::move_to_trash,
             start_session: Session::start,
+            speech_check: None,
+            speech_unavailable: Some("Checking Apple transcription…".into()),
+            has_transcript: false,
+            transcription: None,
+            transcription_status: String::new(),
+            live_preview: None,
         }
     }
 
@@ -176,6 +195,7 @@ impl RecordingTab {
             mic,
             name: String::new(),
             name_focus: false,
+            live_transcription: false,
         });
     }
 
@@ -233,11 +253,16 @@ impl RecordingTab {
             Some(recording) => self.catalog.metadata(recording.id)?,
             None => vec![],
         };
+        self.has_transcript = match self.current() {
+            Some(recording) => self.catalog.has_transcript(recording.id)?,
+            None => false,
+        };
         self.scroll = 0;
         Ok(())
     }
 
     pub fn tick(&mut self) -> Result<()> {
+        self.tick_transcription();
         if self
             .notice
             .as_ref()
@@ -271,6 +296,69 @@ impl RecordingTab {
                 Message::Event(event) => self.capture_event(event),
                 Message::Finished(result) => self.finish(result)?,
             }
+        }
+        Ok(())
+    }
+
+    fn tick_transcription(&mut self) {
+        if let Some(check) = &self.speech_check {
+            self.speech_unavailable = match check.try_recv() {
+                Ok(result) => result.err().map(|error| format!("{error:#}")),
+                Err(TryRecvError::Disconnected) => Some("Cannot check Apple transcription".into()),
+                Err(TryRecvError::Empty) => return,
+            };
+            self.speech_check = None;
+        }
+        let Some((id, job)) = &self.transcription else {
+            return;
+        };
+        if let Some(update) = job.take_update() {
+            self.transcription_status = update;
+        }
+        let result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Transcription worker stopped")),
+        };
+        let id = *id;
+        self.transcription = None;
+        self.transcription_status.clear();
+        match result.and_then(|segments| self.catalog.save_transcript(id, &segments)) {
+            Ok(()) => {
+                if self.current().is_some_and(|recording| recording.id == id) {
+                    self.has_transcript = true;
+                }
+                self.notify(Tone::Success, "Transcript saved · press t to view it");
+            }
+            Err(error) => self.notify(Tone::Warning, format!("Transcript not saved: {error:#}")),
+        }
+    }
+
+    fn open_or_transcribe(&mut self) -> Result<()> {
+        let Some(recording) = self.current() else {
+            return Ok(());
+        };
+        let id = recording.id;
+        let path = recording.path.clone();
+        let segments = self.catalog.transcript(id)?;
+        if !segments.is_empty() {
+            self.has_transcript = true;
+            self.modal = Some(Modal::Transcript {
+                segments,
+                scroll: 0,
+            });
+            return Ok(());
+        }
+        self.has_transcript = false;
+        if let Some(reason) = &self.speech_unavailable {
+            self.notify(Tone::Warning, reason.clone());
+        } else if self.transcription.is_some() {
+            self.notify(Tone::Info, "Transcription already in progress");
+        } else if !path.is_file() {
+            self.notify(Tone::Warning, "The recording’s WAV file is missing");
+        } else {
+            self.transcription = Some((id, transcription::file(path)?));
+            self.transcription_status = "Starting transcription…".into();
         }
         Ok(())
     }
@@ -316,12 +404,19 @@ impl RecordingTab {
                 self.append(Tone::Warning, &warning);
             }
             Event::Input(name) => self.notify(Tone::Info, format!("Microphone: {name}")),
+            Event::TranscriptPreview(text) => self.live_preview = Some(text),
+            Event::TranscriptSaved => self.append(Tone::Success, "Transcript saved"),
+            Event::TranscriptWarning(text) => {
+                self.live_preview = None;
+                self.append(Tone::Warning, &text);
+            }
         }
     }
 
     fn finish(&mut self, result: Result<(), String>) -> Result<()> {
         self.session.take();
         let capture = self.capture.take();
+        self.live_preview = None;
         if matches!(self.modal, Some(Modal::Quit)) {
             self.modal = None;
         }
@@ -372,13 +467,14 @@ impl RecordingTab {
             }
         }
     }
-    fn start(&mut self, source: Source, name: String) {
+    fn start(&mut self, source: Source, name: String, live_transcription: bool) {
         if self.session.is_some() {
             return;
         }
         self.notice = None;
         self.failure = None;
         self.saved_path = None;
+        self.live_preview = live_transcription.then(|| "Starting transcription…".into());
         self.capture = Some(Capture {
             phase: Phase::Starting,
             source,
@@ -392,6 +488,7 @@ impl RecordingTab {
             duration: None,
             overwrite: false,
             name: Some(name),
+            live_transcription,
         }));
     }
 
@@ -408,17 +505,30 @@ impl RecordingTab {
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::Char('n') if self.session.is_none() => self.open_source_picker(),
             KeyCode::Char('s') => self.stop(),
-            KeyCode::Char('r') => match self.refresh(true) {
-                Ok(()) if self.notice.is_none() => {
-                    let count = self.recordings.len();
+            KeyCode::Char('t') => {
+                if let Err(error) = self.open_or_transcribe() {
                     self.notify(
-                        Tone::Info,
-                        format!("Library refreshed · {count} {}", plural(count)),
+                        Tone::Error,
+                        format!("Cannot open or start transcription: {error:#}"),
                     );
                 }
-                Ok(()) => {}
-                Err(error) => self.notify(Tone::Error, format!("{error:#}")),
-            },
+            }
+            KeyCode::Char('r') => {
+                if self.speech_unavailable.is_some() && self.speech_check.is_none() {
+                    self.speech_check = Some(transcription::check());
+                }
+                match self.refresh(true) {
+                    Ok(()) if self.notice.is_none() => {
+                        let count = self.recordings.len();
+                        self.notify(
+                            Tone::Info,
+                            format!("Library refreshed · {count} {}", plural(count)),
+                        );
+                    }
+                    Ok(()) => {}
+                    Err(error) => self.notify(Tone::Error, format!("{error:#}")),
+                }
+            }
             KeyCode::Char('i') => self.modal = Some(Modal::Import(String::new())),
             KeyCode::Char('a') if self.current().is_some() => self.new_metadata(),
             KeyCode::Char('e') => {
@@ -521,6 +631,21 @@ impl RecordingTab {
         }
         match modal {
             Modal::Help => {}
+            Modal::Transcript {
+                segments,
+                mut scroll,
+            } => {
+                scroll = match key.code {
+                    KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1),
+                    KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+                    KeyCode::PageDown => scroll.saturating_add(8),
+                    KeyCode::PageUp => scroll.saturating_sub(8),
+                    KeyCode::Home => 0,
+                    KeyCode::End => u16::MAX,
+                    _ => scroll,
+                };
+                self.modal = Some(Modal::Transcript { segments, scroll });
+            }
             Modal::Rename { id, mut value } => {
                 if key.code == KeyCode::Enter {
                     match self.catalog.set_name(id, &value) {
@@ -560,6 +685,7 @@ impl RecordingTab {
                 mic,
                 mut name,
                 mut name_focus,
+                mut live_transcription,
             } => {
                 if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
                     name_focus = !name_focus;
@@ -568,6 +694,7 @@ impl RecordingTab {
                         mic,
                         name,
                         name_focus,
+                        live_transcription,
                     });
                     return Ok(());
                 }
@@ -578,6 +705,7 @@ impl RecordingTab {
                         mic,
                         name,
                         name_focus,
+                        live_transcription,
                     });
                     return Ok(());
                 }
@@ -592,6 +720,14 @@ impl RecordingTab {
                     }
                     KeyCode::Enter => Some(index),
                     KeyCode::Char(digit @ '1'..='3') => Some(usize::from(digit as u8 - b'1')),
+                    KeyCode::Char('t') => {
+                        if let Some(reason) = &self.speech_unavailable {
+                            self.notify(Tone::Warning, reason.clone());
+                        } else {
+                            live_transcription = !live_transcription;
+                        }
+                        None
+                    }
                     _ => None,
                 };
                 if let Some(choice) = choice {
@@ -603,7 +739,7 @@ impl RecordingTab {
                             "No microphone detected. Connect one or set a default input in System Settings > Sound, or choose System audio",
                         );
                     } else {
-                        self.start(source, name);
+                        self.start(source, name, live_transcription);
                         return Ok(());
                     }
                 }
@@ -612,6 +748,7 @@ impl RecordingTab {
                     mic,
                     name,
                     name_focus,
+                    live_transcription,
                 });
             }
             Modal::Import(mut value) => {
@@ -682,12 +819,12 @@ impl RecordingTab {
                 if *name_focus {
                     vec![("⏎", "start"), ("tab", "sources"), ("^U", "clear")]
                 } else {
-                    vec![
-                        ("↑↓", "choose"),
-                        ("⏎", "start"),
-                        ("tab", "name"),
-                        ("1-3", "quick start"),
-                    ]
+                    let mut hints = vec![("↑↓", "choose"), ("⏎", "start"), ("tab", "name")];
+                    if self.speech_unavailable.is_none() {
+                        hints.push(("t", "toggle live"));
+                    }
+                    hints.push(("1-3", "quick start"));
+                    hints
                 },
                 vec![CANCEL],
             ),
@@ -707,6 +844,10 @@ impl RecordingTab {
             ),
             Some(Modal::Quit) => (vec![("y", "stop & quit"), ("n", "keep recording")], vec![]),
             Some(Modal::Help) => (vec![], vec![("esc", "close")]),
+            Some(Modal::Transcript { .. }) => (
+                vec![("↑↓", "scroll"), ("PgUp/PgDn", "page")],
+                vec![("esc", "close")],
+            ),
             None => {
                 let mut hints = if self.session.is_some() {
                     vec![("s", "stop recording")]
@@ -716,6 +857,16 @@ impl RecordingTab {
                     vec![("n", "new recording")]
                 };
                 if !self.recordings.is_empty() {
+                    if self.has_transcript {
+                        hints.push(("t", "view transcript"));
+                    } else if self.speech_unavailable.is_none()
+                        && self.transcription.is_none()
+                        && self
+                            .current()
+                            .is_some_and(|recording| recording.path.is_file())
+                    {
+                        hints.push(("t", "transcribe"));
+                    }
                     hints.extend([
                         ("↑↓", "browse"),
                         ("e", "rename"),
@@ -752,6 +903,9 @@ impl RecordingTab {
             None if self.failure.is_some() => {
                 Line::styled("✗ recording failed", theme.error().bold())
             }
+            None if self.transcription.is_some() => {
+                Line::styled(self.transcription_status.clone(), theme.warning())
+            }
             None => {
                 let count = self.recordings.len();
                 Line::styled(format!("{count} {}", plural(count)), theme.muted())
@@ -773,6 +927,19 @@ impl RecordingTab {
             .areas(area);
             draw_banner(frame, banner, capture);
             body = rest;
+            if let Some(preview) = &self.live_preview {
+                let [caption, remaining] =
+                    Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(body);
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled("Live transcript · ", theme().accent()),
+                        Span::raw(preview.as_str()),
+                    ]))
+                    .wrap(Wrap { trim: true }),
+                    caption,
+                );
+                body = remaining;
+            }
         } else if let Some(failure) = &self.failure {
             let height = failure_height(failure, area.width).min(area.height / 2);
             let [banner, _, rest] = Layout::vertical([
@@ -802,8 +969,8 @@ impl RecordingTab {
         if let Some(notice) = self.notice.as_ref().filter(|notice| notice.is_toast()) {
             widgets::toast(frame, area, notice);
         }
-        if let Some(modal) = &self.modal {
-            self.draw_modal(frame, area, modal);
+        if let Some(modal) = &mut self.modal {
+            Self::draw_modal(frame, area, modal, self.speech_unavailable.as_deref());
         }
     }
 
@@ -862,7 +1029,23 @@ impl RecordingTab {
             );
             return;
         };
-        let lines = detail_lines(recording, &self.metadata, usize::from(inner.width));
+        let mut lines = detail_lines(recording, &self.metadata, usize::from(inner.width));
+        let transcription = if self.has_transcript {
+            "Transcript available · t to view"
+        } else if let Some(reason) = &self.speech_unavailable {
+            reason
+        } else if self
+            .transcription
+            .as_ref()
+            .is_some_and(|(id, _)| *id == recording.id)
+        {
+            &self.transcription_status
+        } else if !recording.path.is_file() {
+            "Transcript unavailable · WAV missing"
+        } else {
+            "t to transcribe"
+        };
+        lines.insert(0, Line::styled(transcription.to_owned(), theme.muted()));
         let overflow = (lines.len() as u16).saturating_sub(inner.height);
         self.scroll = self.scroll.min(overflow);
         frame.render_widget(
@@ -891,7 +1074,12 @@ impl RecordingTab {
         }
     }
 
-    fn draw_modal(&self, frame: &mut Frame, area: Rect, modal: &Modal) {
+    fn draw_modal(
+        frame: &mut Frame,
+        area: Rect,
+        modal: &mut Modal,
+        speech_unavailable: Option<&str>,
+    ) {
         let theme = theme();
         match modal {
             Modal::Source {
@@ -899,18 +1087,20 @@ impl RecordingTab {
                 mic,
                 name,
                 name_focus,
+                live_transcription,
             } => {
-                let inner = widgets::dialog(frame, area, "New recording", (68, 20), None);
-                let compact = inner.height < 15;
-                let [sources, name_area, destination] = Layout::vertical([
+                let inner = widgets::dialog(frame, area, "New recording", (68, 22), None);
+                let compact = inner.height < 17;
+                let [sources, live, name_area, destination] = Layout::vertical([
                     Constraint::Length(if compact { 3 } else { 9 }),
+                    Constraint::Length(if compact { 1 } else { 2 }),
                     Constraint::Length(4),
                     Constraint::Min(0),
                 ])
                 .areas(inner);
                 let mut lines = vec![];
                 for (position, (source, label, description)) in SOURCES.iter().enumerate() {
-                    let active = position == *index && !name_focus;
+                    let active = position == *index && !*name_focus;
                     let unavailable = source.mic() && *mic == Mic::Missing;
                     let description = match mic {
                         _ if unavailable => {
@@ -946,6 +1136,17 @@ impl RecordingTab {
                     }
                 }
                 frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), sources);
+                let live_status = match speech_unavailable {
+                    Some(reason) => format!("Live transcription disabled · {reason}"),
+                    None if *live_transcription => "Live transcription: On · t to toggle".into(),
+                    None => "Live transcription: Off · t to toggle".into(),
+                };
+                frame.render_widget(
+                    Paragraph::new(live_status)
+                        .style(theme.muted())
+                        .wrap(Wrap { trim: true }),
+                    live,
+                );
                 widgets::input(
                     frame,
                     name_area,
@@ -1033,7 +1234,7 @@ impl RecordingTab {
                     "Key",
                     key,
                     "speaker, project, notes…",
-                    !value_focus,
+                    !*value_focus,
                 );
                 widgets::input(frame, value_area, "Value", value, "", *value_focus);
             }
@@ -1062,8 +1263,31 @@ impl RecordingTab {
                 );
             }
             Modal::Help => {
-                let inner = widgets::dialog(frame, area, "Keyboard shortcuts", (68, 26), None);
+                let inner = widgets::dialog(frame, area, "Keyboard shortcuts", (68, 28), None);
                 frame.render_widget(Paragraph::new(help_lines()), inner);
+            }
+            Modal::Transcript { segments, scroll } => {
+                let inner = widgets::dialog(frame, area, "Transcript", (96, area.height), None);
+                let lines = segments
+                    .iter()
+                    .flat_map(|segment| {
+                        let timestamp =
+                            format!("{}–{} ", duration(segment.start), duration(segment.end));
+                        segment.text.lines().enumerate().map(move |(index, line)| {
+                            let stamp = if index == 0 { timestamp.as_str() } else { "" };
+                            Line::from(vec![
+                                Span::styled(stamp.to_owned(), theme.muted()),
+                                Span::raw(line),
+                            ])
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let paragraph = Paragraph::new(lines).wrap(Wrap { trim: true });
+                let overflow = paragraph
+                    .line_count(inner.width)
+                    .saturating_sub(inner.height.into());
+                *scroll = (*scroll).min(u16::try_from(overflow).unwrap_or(u16::MAX));
+                frame.render_widget(paragraph.scroll((*scroll, 0)), inner);
             }
         }
     }
@@ -1361,11 +1585,13 @@ fn help_lines() -> Vec<Line<'static>> {
         row("PgUp PgDn", "Scroll details"),
         row("i", "Import a WAV by path"),
         row("r", "Refresh library"),
+        row("t", "Transcribe or view selected recording"),
         row("e", "Rename selected recording"),
         row("d  Delete", "Move selected recording to Trash"),
         Line::default(),
         heading("Recording", None),
         row("n", "New recording (choose sources)"),
+        row("t", "Toggle live transcription in source picker"),
         row("s", "Stop and finalize the WAV"),
         Line::default(),
         heading("Metadata", None),
@@ -1664,6 +1890,7 @@ mod tests {
             assert_eq!(args.name.as_deref(), Some("Session 123 项目"));
             assert_eq!(args.source, Source::System);
             assert!(args.output.is_none());
+            assert!(!args.live_transcription);
             Session::spawn(|_, _| Ok(()))
         };
         press(&mut tab, KeyCode::Char('n'));
@@ -1673,6 +1900,59 @@ mod tests {
         assert!(snapshot(&mut tab, 100, 30).contains("Session 123 项目"));
         press(&mut tab, KeyCode::Enter);
         finish(&mut tab);
+    }
+
+    #[test]
+    fn live_toggle_requires_apple_speech_and_resets_for_each_recording() {
+        let (_dir, mut tab) = tab();
+        tab.speech_unavailable = Some("Unsupported test device".into());
+        press(&mut tab, KeyCode::Char('n'));
+        press(&mut tab, KeyCode::Char('t'));
+        assert!(snapshot(&mut tab, 100, 30).contains("Live transcription disabled"));
+        assert!(matches!(
+            tab.modal,
+            Some(Modal::Source {
+                live_transcription: false,
+                ..
+            })
+        ));
+        tab.speech_unavailable = None;
+        press(&mut tab, KeyCode::Char('t'));
+        assert!(snapshot(&mut tab, 100, 30).contains("Live transcription: On"));
+        tab.start_session = |args| {
+            assert!(args.live_transcription);
+            Session::spawn(|_, _| Ok(()))
+        };
+        press(&mut tab, KeyCode::Enter);
+        finish(&mut tab);
+        press(&mut tab, KeyCode::Char('n'));
+        assert!(snapshot(&mut tab, 100, 30).contains("Live transcription: Off"));
+    }
+
+    #[test]
+    fn saved_transcript_can_be_read_without_apple_speech_or_the_wav() {
+        let (dir, mut tab) = tab();
+        let path = dir.path().join("saved.wav");
+        import(&mut tab, &path);
+        let id = tab.current().unwrap().id;
+        tab.catalog
+            .save_transcript(
+                id,
+                &[Segment {
+                    start: 1.0,
+                    end: 3.0,
+                    text: "Saved in the catalog.".into(),
+                }],
+            )
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        tab.refresh(false).unwrap();
+        press(&mut tab, KeyCode::Char('t'));
+        assert!(matches!(tab.modal, Some(Modal::Transcript { .. })));
+        assert!(
+            snapshot(&mut tab, 100, 30).contains("00:00:01.000–00:00:03.000 Saved in the catalog.")
+        );
+        assert!(tab.transcription.is_none());
     }
 
     #[test]
@@ -1845,7 +2125,7 @@ mod tests {
             message: "x".repeat(400),
         });
         snapshot(&mut tab, 60, 16);
-        tab.start(Source::System, String::new());
+        tab.start(Source::System, String::new(), false);
         assert!(tab.failure.is_none());
     }
 
@@ -1957,6 +2237,7 @@ mod tests {
                     mic: Mic::Missing,
                     name: "项目".repeat(80),
                     name_focus: true,
+                    live_transcription: false,
                 },
                 Modal::Rename {
                     id: 0,

@@ -1,3 +1,4 @@
+use crate::transcription::Segment;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{Connection, params};
@@ -40,7 +41,7 @@ impl Catalog {
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = transaction.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            version <= 2,
+            version <= 3,
             "This Sensei catalog requires a newer version of Sensei"
         );
         if version == 0 {
@@ -68,6 +69,19 @@ impl Catalog {
             transaction.execute_batch(
                 "ALTER TABLE record_recordings ADD COLUMN name TEXT;
                 PRAGMA user_version = 2;",
+            )?;
+        }
+        if version <= 2 {
+            transaction.execute_batch(
+                "CREATE TABLE record_transcript_segments (
+                    recording_id INTEGER NOT NULL REFERENCES record_recordings(id) ON DELETE CASCADE,
+                    sequence INTEGER NOT NULL,
+                    start REAL NOT NULL,
+                    end REAL NOT NULL,
+                    text TEXT NOT NULL,
+                    PRIMARY KEY(recording_id, sequence)
+                );
+                PRAGMA user_version = 3;",
             )?;
         }
         transaction.commit()?;
@@ -192,6 +206,56 @@ impl Catalog {
         Ok(statement
             .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn transcript(&self, id: i64) -> Result<Vec<Segment>> {
+        let mut statement = self.0.prepare(
+            "SELECT start, end, text FROM record_transcript_segments
+             WHERE recording_id = ?1 ORDER BY sequence",
+        )?;
+        Ok(statement
+            .query_map([id], |row| {
+                Ok(Segment {
+                    start: row.get(0)?,
+                    end: row.get(1)?,
+                    text: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn has_transcript(&self, id: i64) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM record_transcript_segments WHERE recording_id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn save_transcript(&mut self, id: i64, segments: &[Segment]) -> Result<()> {
+        ensure!(!segments.is_empty(), "No speech detected");
+        let transaction = self.0.transaction()?;
+        transaction.execute(
+            "DELETE FROM record_transcript_segments WHERE recording_id = ?1",
+            [id],
+        )?;
+        {
+            let mut insert = transaction.prepare(
+                "INSERT INTO record_transcript_segments(recording_id, sequence, start, end, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (sequence, segment) in segments.iter().enumerate() {
+                insert.execute(params![
+                    id,
+                    sequence,
+                    segment.start,
+                    segment.end,
+                    segment.text
+                ])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn set_metadata(&self, id: i64, key: &str, value: &str) -> Result<()> {
@@ -322,11 +386,22 @@ mod tests {
         assert_eq!(catalog.import(&path).unwrap(), id);
         assert_eq!(catalog.list().unwrap()[0].date_basis, "filesystem estimate");
         catalog.set_metadata(id, "notes", "old audio").unwrap();
+        let segments = [Segment {
+            start: 0.25,
+            end: 1.75,
+            text: "Bonjour !".into(),
+        }];
+        catalog.save_transcript(id, &segments).unwrap();
+        assert!(catalog.save_transcript(id, &[]).is_err());
+        assert_eq!(catalog.transcript(id).unwrap(), segments);
         let new_id = catalog
             .captured(&path, Utc::now(), "system", false, None)
             .unwrap();
         assert_ne!(id, new_id);
         assert!(catalog.metadata(new_id).unwrap().is_empty());
+        assert!(!catalog.has_transcript(id).unwrap());
+        assert!(!catalog.has_transcript(new_id).unwrap());
+        assert!(catalog.save_transcript(id, &segments).is_err());
         assert_eq!(catalog.list().unwrap()[0].status, "complete");
         catalog
             .captured(&path, Utc::now(), "both", true, Some("  Standup  "))
@@ -334,7 +409,7 @@ mod tests {
         assert_eq!(catalog.list().unwrap()[0].status, "partial");
         assert_eq!(catalog.list().unwrap()[0].name.as_deref(), Some("Standup"));
         assert!(catalog.import(&dir.path().join("missing.wav")).is_err());
-        catalog.0.pragma_update(None, "user_version", 3).unwrap();
+        catalog.0.pragma_update(None, "user_version", 4).unwrap();
         assert!(Catalog::open(&dir.path().join("sensei.db")).is_err());
     }
 

@@ -73,6 +73,9 @@ pub struct RecordArgs {
     /// Replace an existing output only after a recording has been finalized
     #[arg(long)]
     pub overwrite: bool,
+    /// Show live transcription and save it with the recording when Apple Speech is available
+    #[arg(long)]
+    pub live_transcription: bool,
 }
 
 pub fn parse_duration(value: &str) -> Result<Duration, String> {
@@ -132,6 +135,7 @@ mod tests {
             "--overwrite",
             "--name",
             "Standup",
+            "--live-transcription",
         ])
         .unwrap();
         let Some(Command::Record(args)) = cli.command else {
@@ -143,6 +147,7 @@ mod tests {
         assert_eq!(args.output.unwrap(), PathBuf::from("custom.wav"));
         assert!(args.overwrite);
         assert_eq!(args.name.as_deref(), Some("Standup"));
+        assert!(args.live_transcription);
     }
     #[test]
     fn parses_duration_units_and_rejects_bad_values() {
@@ -178,6 +183,7 @@ mod tests {
             panic!()
         };
         assert_eq!(args.source, Source::Both);
+        assert!(!args.live_transcription);
         assert!(args.output.is_none());
         assert!(!args.overwrite);
         assert!(Cli::try_parse_from(["sensei", "record", "--source", "video"]).is_err());

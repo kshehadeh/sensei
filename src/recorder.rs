@@ -4,6 +4,7 @@ use crate::{
     catalog::Catalog,
     cli::{RecordArgs, Source},
     output::Output,
+    transcription::Live,
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -35,6 +36,9 @@ pub enum Event {
     },
     Warning(String),
     Input(String),
+    TranscriptPreview(String),
+    TranscriptSaved,
+    TranscriptWarning(String),
 }
 
 pub fn record(args: RecordArgs) -> Result<()> {
@@ -43,6 +47,7 @@ pub fn record(args: RecordArgs) -> Result<()> {
     ctrlc::set_handler(move || signal_stop.store(true, Ordering::Relaxed))
         .context("Cannot install shutdown handler")?;
     let terminal = std::io::stderr().is_terminal();
+    let args_live = args.live_transcription;
     let mut source = args.source;
     run(args, stop, |event| match event {
         Event::Started {
@@ -57,7 +62,7 @@ pub fn record(args: RecordArgs) -> Result<()> {
                 limit.as_secs()
             );
         }
-        Event::Progress(elapsed) if terminal => {
+        Event::Progress(elapsed) if terminal && !args_live => {
             eprint!(
                 "\rRecording {source} | {:02}:{:02}:{:02}",
                 elapsed.as_secs() / 3600,
@@ -82,6 +87,9 @@ pub fn record(args: RecordArgs) -> Result<()> {
         }
         Event::Warning(message) => eprintln!("{message}"),
         Event::Input(name) => eprintln!("Microphone: {name}"),
+        Event::TranscriptPreview(text) if terminal => eprintln!("{text}"),
+        Event::TranscriptSaved => eprintln!("Transcript saved to the Sensei library"),
+        Event::TranscriptWarning(text) => eprintln!("{text}"),
         _ => {}
     })
 }
@@ -94,9 +102,10 @@ pub fn run(args: RecordArgs, stop: Arc<AtomicBool>, emit: impl FnMut(Event)) -> 
         emit,
         Capture::start,
         |path, started, source, partial| {
-            Catalog::open_default()?
-                .captured(path, started, &source.to_string(), partial, name.as_deref())
-                .map(|_| ())
+            let mut catalog = Catalog::open_default()?;
+            let id =
+                catalog.captured(path, started, &source.to_string(), partial, name.as_deref())?;
+            Ok((catalog, id))
         },
     )
 }
@@ -126,7 +135,12 @@ fn run_with<C: CaptureStream>(
     stop: Arc<AtomicBool>,
     mut emit: impl FnMut(Event),
     start: impl FnOnce(Source, Option<&str>, mpsc::SyncSender<Packet>, backend::Failure) -> Result<C>,
-    mut catalog: impl FnMut(&std::path::Path, chrono::DateTime<chrono::Utc>, Source, bool) -> Result<()>,
+    catalog: impl FnOnce(
+        &std::path::Path,
+        chrono::DateTime<chrono::Utc>,
+        Source,
+        bool,
+    ) -> Result<(Catalog, i64)>,
 ) -> Result<()> {
     if stop.load(Ordering::Relaxed) {
         return Ok(());
@@ -158,12 +172,29 @@ fn run_with<C: CaptureStream>(
         sample_format: hound::SampleFormat::Int,
     };
     let mut writer = hound::WavWriter::new(BufWriter::new(output.file()?), spec)?;
+    let mut live = if args.live_transcription {
+        match (|| {
+            writer.flush()?;
+            Live::start(output.file()?)
+        })() {
+            Ok(live) => Some(live),
+            Err(error) => {
+                emit(Event::TranscriptWarning(format!(
+                    "Live transcription unavailable: {error:#}"
+                )));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut mixer = Mixer::new(origin, args.source == Source::Both);
     let mut system = TrackConverter::default();
     let mut mic = TrackConverter::default();
     let mut mic_seen = None;
     let mut system_seen = false;
     let mut last_status = Instant::now();
+    let mut last_publish = 0;
     let mut last_device_check = Instant::now();
     emit(Event::Started {
         path: output.path().to_path_buf(),
@@ -206,8 +237,27 @@ fn run_with<C: CaptureStream>(
             let elapsed = started.elapsed().min(duration);
             let ready = elapsed.saturating_sub(LOOKAHEAD).as_secs_f64();
             write_until(&mut writer, &mut mixer, (ready * RATE as f64) as u64)?;
+            if let Some(feed) = &live
+                && mixer.cursor() - last_publish >= u64::from(RATE / 5)
+            {
+                match writer.flush() {
+                    Ok(()) => {
+                        last_publish = mixer.cursor();
+                        feed.publish(last_publish);
+                    }
+                    Err(error) => {
+                        live = None;
+                        emit(Event::TranscriptWarning(format!(
+                            "Live transcription stopped: {error:#}"
+                        )));
+                    }
+                }
+            }
             if last_status.elapsed() >= Duration::from_secs(1) {
                 emit(Event::Progress(elapsed));
+                if let Some(text) = live.as_ref().and_then(|live| live.job.take_update()) {
+                    emit(Event::TranscriptPreview(text));
+                }
                 last_status = Instant::now();
             }
         }
@@ -252,6 +302,7 @@ fn run_with<C: CaptureStream>(
         }
         None => Ok(()),
     };
+    let written_frames = u64::from(writer.duration());
     writer.finalize().context("Cannot finalize WAV recording")?;
     let path = output.save()?;
     let partial = recording.is_err()
@@ -263,11 +314,25 @@ fn run_with<C: CaptureStream>(
         elapsed,
         partial,
     });
-    if let Err(error) = catalog(&path, recorded_at, args.source, partial) {
-        emit(Event::Warning(format!(
+    match catalog(&path, recorded_at, args.source, partial) {
+        Ok((mut catalog, id)) => {
+            if let Some(live) = live {
+                emit(Event::TranscriptPreview("Finalizing transcript…".into()));
+                match live
+                    .finish(written_frames)
+                    .and_then(|text| catalog.save_transcript(id, &text))
+                {
+                    Ok(()) => emit(Event::TranscriptSaved),
+                    Err(error) => emit(Event::TranscriptWarning(format!(
+                        "Live transcript not saved: {error:#}"
+                    ))),
+                }
+            }
+        }
+        Err(error) => emit(Event::Warning(format!(
             "Audio saved at {}, but catalog update failed: {error:#}. Import it by path to retry.",
             path.display()
-        )));
+        ))),
     }
     recording?;
     stop_result?;
@@ -346,13 +411,15 @@ mod tests {
             duration: Some(Duration::from_millis(25)),
             overwrite: false,
             name: None,
+            live_transcription: false,
         }
     }
 
     #[test]
     fn shared_capture_publishes_and_catalogs_complete_and_partial_wavs() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = Catalog::open(&dir.path().join("sensei.db")).unwrap();
+        let db = dir.path().join("sensei.db");
+        let catalog = Catalog::open(&db).unwrap();
         for partial in [false, true] {
             let path = dir.path().join(if partial {
                 "partial.wav"
@@ -382,9 +449,9 @@ mod tests {
                     })
                 },
                 |path, date, source, partial| {
-                    catalog
-                        .captured(path, date, &source.to_string(), partial, None)
-                        .map(|_| ())
+                    let mut catalog = Catalog::open(&db)?;
+                    let id = catalog.captured(path, date, &source.to_string(), partial, None)?;
+                    Ok((catalog, id))
                 },
             );
             assert_eq!(result.is_err(), partial);
