@@ -1,0 +1,398 @@
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
+use rusqlite::{Connection, params};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub struct Catalog(Connection);
+
+#[derive(Debug)]
+pub struct Recording {
+    pub id: i64,
+    pub path: PathBuf,
+    pub recorded_at: String,
+    pub date_basis: String,
+    pub duration: f64,
+    pub size: u64,
+    pub source: Option<String>,
+    pub status: String,
+    /// Optional display name; the file name is shown when unset.
+    pub name: Option<String>,
+}
+
+impl Catalog {
+    pub fn open_default() -> Result<Self> {
+        Self::open(&crate::paths::sensei_dir()?.join("sensei.db"))
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .context("Cannot create Sensei configuration directory")?;
+        }
+        let mut connection = Connection::open(path).context("Cannot open Sensei catalog")?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        // Serialize first-run migrations with other Sensei processes.
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 = transaction.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(
+            version <= 2,
+            "This Sensei catalog requires a newer version of Sensei"
+        );
+        if version == 0 {
+            transaction.execute_batch(
+                "CREATE TABLE record_recordings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    recorded_at TEXT NOT NULL,
+                    date_basis TEXT NOT NULL,
+                    duration REAL NOT NULL,
+                    size INTEGER NOT NULL,
+                    source TEXT,
+                    status TEXT NOT NULL
+                );
+                CREATE TABLE record_metadata (
+                    recording_id INTEGER NOT NULL REFERENCES record_recordings(id) ON DELETE CASCADE,
+                    key TEXT NOT NULL CHECK(length(trim(key)) > 0),
+                    value TEXT NOT NULL,
+                    PRIMARY KEY(recording_id, key)
+                );
+                PRAGMA user_version = 1;"
+            )?;
+        }
+        if version <= 1 {
+            transaction.execute_batch(
+                "ALTER TABLE record_recordings ADD COLUMN name TEXT;
+                PRAGMA user_version = 2;",
+            )?;
+        }
+        transaction.commit()?;
+        Ok(Self(connection))
+    }
+
+    pub fn list(&self) -> Result<Vec<Recording>> {
+        let mut statement = self.0.prepare(
+            "SELECT id, path, recorded_at, date_basis, duration, size, source, status, name
+             FROM record_recordings ORDER BY recorded_at DESC, id DESC",
+        )?;
+        Ok(statement
+            .query_map([], |row| {
+                Ok(Recording {
+                    id: row.get(0)?,
+                    path: PathBuf::from(row.get::<_, String>(1)?),
+                    recorded_at: row.get(2)?,
+                    date_basis: row.get(3)?,
+                    duration: row.get(4)?,
+                    size: row.get(5)?,
+                    source: row.get(6)?,
+                    status: row.get(7)?,
+                    name: row.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn import(&mut self, path: &Path) -> Result<i64> {
+        self.store(path, None, None)
+    }
+
+    pub fn captured(
+        &mut self,
+        path: &Path,
+        started: DateTime<Utc>,
+        source: &str,
+        partial: bool,
+        name: Option<&str>,
+    ) -> Result<i64> {
+        self.store(path, Some((started, source, partial)), name)
+    }
+
+    fn store(
+        &mut self,
+        path: &Path,
+        capture: Option<(DateTime<Utc>, &str, bool)>,
+        name: Option<&str>,
+    ) -> Result<i64> {
+        let name = name.map(str::trim).filter(|name| !name.is_empty());
+        let path = std::fs::canonicalize(path)
+            .with_context(|| format!("Cannot access {}", path.display()))?;
+        let path_text = path
+            .to_str()
+            .context("Recording path is not valid Unicode")?;
+        let wav = hound::WavReader::open(&path).context("Cannot read WAV recording")?;
+        let spec = wav.spec();
+        ensure!(
+            spec.sample_rate > 0 && spec.channels > 0,
+            "Invalid WAV format"
+        );
+        let duration = wav.duration() as f64 / spec.sample_rate as f64;
+        let file = std::fs::metadata(&path)?;
+        let size = i64::try_from(file.len()).context("Recording is too large to catalog")?;
+        let (date, basis, source, status) = match capture {
+            Some((date, source, partial)) => (
+                date,
+                "capture",
+                Some(source),
+                if partial { "partial" } else { "complete" },
+            ),
+            None => match filename_date(&path) {
+                Some(date) => (date, "filename", None, "imported"),
+                None => (
+                    file.created().or_else(|_| file.modified())?.into(),
+                    "filesystem estimate",
+                    None,
+                    "imported",
+                ),
+            },
+        };
+        let transaction = self.0.transaction()?;
+        if capture.is_some() {
+            // Explicit replacement starts a new identity; annotations belong to the old audio.
+            transaction.execute("DELETE FROM record_recordings WHERE path = ?1", [path_text])?;
+        }
+        transaction.execute(
+            "INSERT INTO record_recordings(path, recorded_at, date_basis, duration, size, source, status, name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(path) DO UPDATE SET duration = excluded.duration, size = excluded.size",
+            params![path_text, date.to_rfc3339(), basis, duration, size, source, status, name],
+        )?;
+        let id = transaction.query_row(
+            "SELECT id FROM record_recordings WHERE path = ?1",
+            [path_text],
+            |r| r.get(0),
+        )?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    pub fn discover(&mut self, directory: &Path) -> Result<usize> {
+        if !directory.exists() {
+            return Ok(0);
+        }
+        let mut count = 0;
+        for entry in std::fs::read_dir(directory)
+            .with_context(|| format!("Cannot scan {}", directory.display()))?
+        {
+            let path = entry?.path();
+            if filename_stamp(&path).is_some() && path.is_file() && self.import(&path).is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn metadata(&self, id: i64) -> Result<Vec<(String, String)>> {
+        let mut statement = self.0.prepare(
+            "SELECT key, value FROM record_metadata WHERE recording_id = ?1 ORDER BY key",
+        )?;
+        Ok(statement
+            .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_metadata(&self, id: i64, key: &str, value: &str) -> Result<()> {
+        let key = key.trim();
+        if key.is_empty() {
+            bail!("Metadata key cannot be empty");
+        }
+        self.0.execute(
+            "INSERT INTO record_metadata(recording_id, key, value) VALUES (?1, ?2, ?3)
+             ON CONFLICT(recording_id, key) DO UPDATE SET value = excluded.value",
+            params![id, key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Set or clear (with an empty name) a recording's display name.
+    pub fn set_name(&self, id: i64, name: &str) -> Result<()> {
+        let name = name.trim();
+        let changed = self.0.execute(
+            "UPDATE record_recordings SET name = ?2 WHERE id = ?1",
+            params![id, (!name.is_empty()).then_some(name)],
+        )?;
+        ensure!(changed == 1, "Recording is no longer in the catalog");
+        Ok(())
+    }
+
+    /// Remove a recording and its metadata from the catalog. The audio file
+    /// is left untouched; callers decide what happens to it.
+    pub fn remove(&self, id: i64) -> Result<()> {
+        self.0
+            .execute("DELETE FROM record_recordings WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn delete_metadata(&self, id: i64, key: &str) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM record_metadata WHERE recording_id = ?1 AND key = ?2",
+            params![id, key],
+        )?;
+        Ok(())
+    }
+}
+
+fn filename_stamp(path: &Path) -> Option<NaiveDateTime> {
+    if !path.extension()?.eq_ignore_ascii_case("wav") {
+        return None;
+    }
+    let name = path.file_stem()?.to_str()?.strip_prefix("sensei-")?;
+    let stamp = name.get(..17)?;
+    let suffix = name.get(17..)?;
+    if !suffix.is_empty()
+        && !suffix
+            .strip_prefix('-')
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d-%H%M%S").ok()
+}
+
+fn filename_date(path: &Path) -> Option<DateTime<Utc>> {
+    Some(
+        Local
+            .from_local_datetime(&filename_stamp(path)?)
+            .earliest()?
+            .with_timezone(&Utc),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn wav(path: &Path) {
+        let mut writer = hound::WavWriter::create(
+            path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..960 {
+            writer.write_sample(0_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn discovery_is_idempotent_and_missing_files_keep_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sensei-2026-12-09-143052-1.wav");
+        wav(&path);
+        wav(&dir.path().join("other.wav"));
+        std::fs::write(dir.path().join("sensei-2026-12-09-143053.wav"), b"invalid").unwrap();
+        let db = dir.path().join("config/sensei.db");
+        let mut catalog = Catalog::open(&db).unwrap();
+        catalog.discover(dir.path()).unwrap();
+        catalog.discover(dir.path()).unwrap();
+        let rows = catalog.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].date_basis, "filename");
+        assert!((rows[0].duration - 0.01).abs() < 1e-9);
+        let id = rows[0].id;
+        catalog.set_metadata(id, "project", "one").unwrap();
+        catalog.set_metadata(id, "project", "two").unwrap();
+        assert!(catalog.set_metadata(id, "  ", "bad").is_err());
+        drop(catalog);
+        std::fs::remove_file(path).unwrap();
+        let catalog = Catalog::open(&db).unwrap();
+        assert_eq!(
+            catalog.metadata(id).unwrap(),
+            vec![("project".into(), "two".into())]
+        );
+        assert_eq!(catalog.list().unwrap().len(), 1);
+        catalog.delete_metadata(id, "project").unwrap();
+        assert!(catalog.metadata(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_and_capture_replacement_preserve_correct_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.wav");
+        wav(&path);
+        let mut catalog = Catalog::open(&dir.path().join("sensei.db")).unwrap();
+        let id = catalog.import(&path).unwrap();
+        assert_eq!(catalog.import(&path).unwrap(), id);
+        assert_eq!(catalog.list().unwrap()[0].date_basis, "filesystem estimate");
+        catalog.set_metadata(id, "notes", "old audio").unwrap();
+        let new_id = catalog
+            .captured(&path, Utc::now(), "system", false, None)
+            .unwrap();
+        assert_ne!(id, new_id);
+        assert!(catalog.metadata(new_id).unwrap().is_empty());
+        assert_eq!(catalog.list().unwrap()[0].status, "complete");
+        catalog
+            .captured(&path, Utc::now(), "both", true, Some("  Standup  "))
+            .unwrap();
+        assert_eq!(catalog.list().unwrap()[0].status, "partial");
+        assert_eq!(catalog.list().unwrap()[0].name.as_deref(), Some("Standup"));
+        assert!(catalog.import(&dir.path().join("missing.wav")).is_err());
+        catalog.0.pragma_update(None, "user_version", 3).unwrap();
+        assert!(Catalog::open(&dir.path().join("sensei.db")).is_err());
+    }
+
+    #[test]
+    fn names_removal_and_v1_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sensei.db");
+        // A catalog created by the first schema version, with existing data.
+        let legacy = Connection::open(&db).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE record_recordings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE,
+                    recorded_at TEXT NOT NULL, date_basis TEXT NOT NULL, duration REAL NOT NULL,
+                    size INTEGER NOT NULL, source TEXT, status TEXT NOT NULL);
+                CREATE TABLE record_metadata (
+                    recording_id INTEGER NOT NULL REFERENCES record_recordings(id) ON DELETE CASCADE,
+                    key TEXT NOT NULL CHECK(length(trim(key)) > 0), value TEXT NOT NULL,
+                    PRIMARY KEY(recording_id, key));
+                INSERT INTO record_recordings VALUES
+                    (7, '/old.wav', '2026-01-01T00:00:00+00:00', 'capture', 1.0, 10, 'system', 'complete');
+                INSERT INTO record_metadata VALUES (7, 'speaker', 'A');
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        drop(legacy);
+        let catalog = Catalog::open(&db).unwrap();
+        let rows = catalog.list().unwrap();
+        assert_eq!((rows[0].id, rows[0].name.as_deref()), (7, None));
+        catalog.set_name(7, "  Weekly sync ").unwrap();
+        assert_eq!(
+            catalog.list().unwrap()[0].name.as_deref(),
+            Some("Weekly sync")
+        );
+        catalog.set_name(7, "   ").unwrap();
+        assert_eq!(catalog.list().unwrap()[0].name, None);
+        assert!(catalog.set_name(99, "x").is_err());
+        catalog.remove(7).unwrap();
+        assert!(catalog.list().unwrap().is_empty());
+        assert!(catalog.metadata(7).unwrap().is_empty());
+        drop(catalog);
+        // Reopening an up-to-date catalog is a no-op.
+        Catalog::open(&db).unwrap();
+    }
+
+    #[test]
+    fn metadata_is_scoped_to_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::open(&dir.path().join("sensei.db")).unwrap();
+        let a = dir.path().join("a.wav");
+        let b = dir.path().join("b.wav");
+        wav(&a);
+        wav(&b);
+        let a = catalog.import(&a).unwrap();
+        let b = catalog.import(&b).unwrap();
+        catalog.set_metadata(a, "speaker", "A").unwrap();
+        catalog.set_metadata(b, "speaker", "B").unwrap();
+        assert_eq!(catalog.metadata(a).unwrap()[0].1, "A");
+        assert_eq!(catalog.metadata(b).unwrap()[0].1, "B");
+    }
+}

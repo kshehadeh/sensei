@@ -1,6 +1,6 @@
 # sensei
 
-A Rust CLI for local media work. The first version records macOS system playback,
+A Rust CLI and full-screen terminal workspace for local media work. Sensei records macOS system playback,
 microphone input, or both into one WAV file. No account, cloud service, or virtual
 audio driver is required.
 
@@ -23,6 +23,7 @@ From this directory:
 ```sh
 cargo build --release --locked
 ./target/release/sensei --help
+./target/release/sensei
 ./target/release/sensei devices
 ./target/release/sensei record
 ```
@@ -39,11 +40,114 @@ between debug and release binaries.
 
 ## Recording
 
+### Terminal workspace
+
+Run `sensei` (or `sensei tui`) in an interactive terminal to open the Ratatui
+workspace. The header shows the active feature (**Recording** is the first)
+and a live status: the library size, or a red `● REC` clock while capturing.
+Recordings are listed on the left with their length and date; the selected
+recording's details and metadata are on the right. Below 84 columns the panes
+stack vertically, and below 60×16 the workspace asks you to resize. The footer
+shows the keys available in the current context; press `?` for the full list.
+
+Feedback depends on severity:
+
+- Successes and info (`✓ Metadata saved`) appear as a small toast in the
+  bottom-right corner and disappear after four seconds.
+- Warnings and errors appear above the key hints with a solid `! WARNING` or
+  `✗ ERROR` label and stay until your next action.
+- If a recording fails, including immediately at start, a red
+  **RECORDING FAILED** banner replaces the recording banner with the source and
+  the reason, and the header shows `✗ recording failed`. It stays while you
+  browse; press `n` to try again or `x` (or Esc) to dismiss it.
+
+Colors follow your terminal palette and are never the only signal: every state
+also has a symbol or label. Set `NO_COLOR=1` (or use `TERM=dumb`) for a
+monochrome theme that uses bold, dim, and reverse video instead.
+
+| Key | Action |
+| --- | --- |
+| ? | Show all keyboard shortcuts |
+| Tab / Shift+Tab | Next / previous feature tab |
+| ↑ / ↓ or k / j | Select a recording |
+| Home / End or g / G | First / last recording |
+| n | Choose sources; Tab to set an optional name; Enter (or 1–3 on sources) starts recording |
+| e | Rename the selected recording (display name only) |
+| d / Delete | Confirm moving selected audio to Trash and removing its catalog entry and metadata |
+| s | Stop capture and finalize the WAV |
+| x | Dismiss a recording failure banner |
+| a | Add or update a custom metadata key/value pair on the selected recording |
+| i | Import a WAV by path (no copy or move) |
+| r | Refresh library: discover recordings in the recordings directory and Downloads |
+| PgUp / PgDn | Scroll recording details |
+| q / Ctrl+C | Quit; during capture, confirm stopping and saving first |
+| Esc | Cancel a dialog, dismiss a failure banner, or quit when neither is open |
+
+In an input dialog, type to append, Backspace to remove, and Ctrl+U to clear a
+field. Tab switches fields; Enter advances from key to value, then saves.
+Ctrl+S also saves metadata. Metadata is displayed in the right details pane.
+Use `a` with an existing key to update its value. There is no separate metadata
+manager or shortcut for deleting individual entries. Metadata changes never
+modify the audio file.
+
+**Refresh library** (`r`) reloads the catalog and discovers default-named Sensei
+WAVs in `~/.config/sensei/recordings` and `~/Downloads`, including recordings made
+outside the current workspace. It does not move files or search other folders.
+
+Names are stored in the catalog, not in the WAV or file name. Clear a name to
+show the file name again. Deletion requires `y`; Enter does not confirm it.
+Audio can be restored from Finder's Trash, but removed metadata is not restored.
+Missing files can be removed from the catalog. Files being recorded cannot be deleted.
+
+TUI recordings use the default microphone, `~/.config/sensei/recordings` destination, and six-hour
+limit. Use the CLI flags below for a custom device, path, or duration. Capture
+runs independently of rendering, so browsing and annotation remain available
+while recording. macOS permission prompts may still require a response before
+capture starts or a pending stop can finish.
+
+### Recording catalog
+
+Sensei keeps its SQLite catalog at **`~/.config/sensei/sensei.db`**, including on
+macOS. SQLite is bundled; no database server or separate SQLite installation is
+required. New WAVs are stored under `~/.config/sensei/recordings` unless
+`--output` specifies another destination. Existing files are not relocated.
+
+- New CLI and TUI captures are cataloged after the WAV is saved, including
+  recoverable partial recordings. A catalog failure reports the saved audio
+  path without deleting the WAV; import the path to retry.
+- Opening the workspace or pressing `r` discovers valid WAVs named
+  `sensei-YYYY-MM-DD-HHMMSS.wav` (including numeric collision suffixes) directly
+  inside `~/.config/sensei/recordings` and `~/Downloads`. Other names and
+  directories are not scanned.
+- Import custom-named or relocated files with `i`. Reimporting the same resolved
+  path does not create duplicates. Imports reference the file in place.
+- Older default-named files use their filename's local timestamp. Other imports
+  use the filesystem creation time, or modification time if unavailable, labeled
+  **filesystem estimate**. Imported source and completion status are unknown.
+- Missing files remain listed with their metadata. Importing a moved file creates
+  a separate catalog entry; Sensei does not guess file identity across moves.
+- A successful `sensei record --overwrite` replaces the catalog identity and
+  clears annotations belonging to the old audio. Failed starts leave it intact.
+
+Feature-owned tables use the CLI command name as their prefix:
+`record_recordings` stores recording facts and `record_metadata` stores custom
+text key/value pairs, unique per recording. Future features should use their own
+command prefix. Schema changes are versioned and applied transactionally.
+Schema v2 adds an optional display name and preserves existing recordings and metadata.
+
+The library and metadata editor are cross-platform. Starting audio capture still
+requires macOS 15 or newer; Linux and Windows report an unsupported-platform
+error without closing the workspace. Moving audio to Trash currently requires
+macOS; removing a missing file's catalog entry works on every platform.
+
+### CLI capture
+
 ```sh
 sensei record
 sensei record --source system
 sensei record --source mic
 sensei record --duration 5m
+sensei record --name "Weekly standup"
 sensei record --duration 1m30s --output ~/Desktop/session.wav
 sensei devices
 sensei record --input-device '<ID from devices>'
@@ -51,8 +155,9 @@ sensei record --output session.wav --overwrite
 ```
 
 - Default source: `both`, mixed into a single stereo, 48 kHz, 16-bit PCM WAV.
-- Default destination: `~/Downloads/sensei-YYYY-MM-DD-HHMMSS.wav`, using your local
-  time. The Downloads directory is created if necessary.
+- Default destination: `~/.config/sensei/recordings/sensei-YYYY-MM-DD-HHMMSS.wav`,
+  using your local time. The recordings directory is created if necessary.
+- `--name` sets an optional catalog display name without changing the file name.
 - Timestamp collisions get a numeric suffix, never overwrite another recording.
 - `--output` accepts an absolute or relative `.wav` path. Its parent must exist.
 - Ctrl+C or SIGTERM stops capture, drains queued audio, and finalizes the WAV.
@@ -107,6 +212,12 @@ cargo test --locked
 
 Tests cover CLI parsing, duration limits, collision and overwrite protection,
 PCM layouts, timestamp mixing, and resampling against an analytic waveform.
+They also cover catalog persistence and v1 migration, discovery/import, metadata isolation,
+display names, delete confirmation, Trash failures and active-file protection,
+capture cancellation and failure handling with controlled capture fixtures,
+quit/save races, and TUI layouts at multiple sizes. Live terminal checks can use
+a temporary `HOME` to avoid modifying the real catalog or scanning personal
+recordings.
 Live capture also needs manual permission and hardware checks:
 
 1. Record known playback with `--source system --duration 5s`; listen to the WAV.
@@ -131,7 +242,7 @@ Release tags (`vMAJOR.MINOR.PATCH`, on commits reachable from `main`) publish:
 | Linux | x86-64, ARM64 | `.tar.gz` |
 | Windows | x86-64 | `.zip` |
 
-Linux and Windows binaries build the CLI but **cannot record audio yet**.
+Linux and Windows binaries support the CLI and recording library TUI but **cannot record audio yet**.
 macOS binaries are Developer ID signed and notarized using the same
 GoReleaser/Quill approach as store, with a microphone entitlement. Releases
 include `checksums.txt` and update the `sensei` cask in `kshehadeh/homebrew-tap`.

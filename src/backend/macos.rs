@@ -34,6 +34,24 @@ pub fn clock() -> f64 {
     time.value as f64 / time.timescale as f64
 }
 
+/// Move a file to the user's Trash so it can be restored from Finder.
+pub fn move_to_trash(path: &std::path::Path) -> Result<()> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    let text = path
+        .to_str()
+        .context("Recording path is not valid Unicode")?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(text));
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, None)
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Cannot move {} to the Trash: {}",
+                path.display(),
+                error.localizedDescription()
+            )
+        })
+}
+
 pub fn devices() -> Result<Vec<Device>> {
     Ok(AudioInputDevice::list()
         .into_iter()
@@ -79,6 +97,7 @@ fn request_permissions(microphone: bool) -> Result<()> {
 pub struct Capture {
     stream: SCStream,
     microphone: Option<String>,
+    microphone_name: Option<String>,
     running: bool,
 }
 
@@ -101,7 +120,7 @@ impl Capture {
             .parse()
             .context("Cannot determine macOS version")?;
         ensure!(major >= 15, "sensei requires macOS 15 or newer");
-        let microphone = if source.mic() {
+        let selected = if source.mic() {
             let devices = AudioInputDevice::list();
             let selected = if let Some(id) = input {
                 devices
@@ -114,11 +133,12 @@ impl Capture {
                 devices.into_iter().find(|device| device.is_default)
                     .context("No default microphone is available. Run `sensei devices` and select --input-device")?
             };
-            eprintln!("Microphone: {}", selected.name);
-            Some(selected.id)
+            Some(selected)
         } else {
             None
         };
+        let microphone = selected.as_ref().map(|device| device.id.clone());
+        let microphone_name = selected.map(|device| device.name);
         request_permissions(source.mic())?;
         let content = SCShareableContent::get().context("Cannot initialize system capture. Check Screen & System Audio Recording permissions and restart your terminal")?;
         let display = content.displays().into_iter().next().context(
@@ -183,8 +203,13 @@ impl Capture {
         Ok(Self {
             stream,
             microphone,
+            microphone_name,
             running: true,
         })
+    }
+
+    pub fn input_name(&self) -> Option<&str> {
+        self.microphone_name.as_deref()
     }
 
     pub fn stop(&mut self) -> Result<()> {

@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "tui-design": {
+      "commit": "03e76c06caa83f5c1c606cf28d46b92f6e129ef0",
+      "computedHash": "c6f6cd2dc4a411950f7b85e9123f0ff0c11fddf3af48e2f07b6d7cfeb9f0b715",
+      "skillPath": "skills/tui-design/SKILL.md",
+      "source": "pageton/tui-design-skill",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

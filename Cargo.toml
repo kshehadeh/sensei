@@ -14,11 +14,17 @@ dirs = "6"
 hound = "3.5"
 samplerate = "0.2"
 tempfile = "3"
+ratatui = "0.29"
+crossterm = "0.28"
+rusqlite = { version = "0.32", features = ["bundled"] }
+unicode-width = "0.2"
+unicode-segmentation = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 screencapturekit = { version = "12.0.1", features = ["macos_15_0"] }
 objc2 = "0.6"
 block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 
 [profile.release]

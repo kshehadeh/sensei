@@ -10,16 +10,17 @@ const VERSION: &str = match option_env!("SENSEI_VERSION") {
 #[command(
     name = "sensei",
     version = VERSION,
-    about = "Local media tools for macOS",
-    subcommand_required = true
+    about = "Local media tools for macOS"
 )]
 pub struct Cli {
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Open the full-screen Sensei workspace
+    Tui,
     /// Record system playback, microphone input, or both to a WAV file
     Record(RecordArgs),
     /// List available microphone IDs and the default input
@@ -57,9 +58,12 @@ pub struct RecordArgs {
     /// Sources to record (both are mixed into one stereo file)
     #[arg(long, value_enum, default_value = "both")]
     pub source: Source,
-    /// Destination WAV file; defaults to ~/Downloads/sensei-<timestamp>.wav
+    /// Destination WAV file; defaults to ~/.config/sensei/recordings/sensei-<timestamp>.wav
     #[arg(short, long)]
     pub output: Option<PathBuf>,
+    /// Display name shown in the workspace (the file name is unchanged)
+    #[arg(long)]
+    pub name: Option<String>,
     /// Microphone ID from `sensei devices`; otherwise use the default input
     #[arg(long)]
     pub input_device: Option<String>,
@@ -104,6 +108,43 @@ pub fn parse_duration(value: &str) -> Result<Duration, String> {
 mod tests {
     use super::*;
     #[test]
+    fn workspace_and_existing_entry_points() {
+        assert!(Cli::try_parse_from(["sensei"]).unwrap().command.is_none());
+        assert!(matches!(
+            Cli::try_parse_from(["sensei", "tui"]).unwrap().command,
+            Some(Command::Tui)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["sensei", "devices"]).unwrap().command,
+            Some(Command::Devices)
+        ));
+        let cli = Cli::try_parse_from([
+            "sensei",
+            "record",
+            "--source",
+            "mic",
+            "--input-device",
+            "test",
+            "--duration",
+            "5m",
+            "--output",
+            "custom.wav",
+            "--overwrite",
+            "--name",
+            "Standup",
+        ])
+        .unwrap();
+        let Some(Command::Record(args)) = cli.command else {
+            panic!()
+        };
+        assert_eq!(args.source, Source::Mic);
+        assert_eq!(args.input_device.as_deref(), Some("test"));
+        assert_eq!(args.duration.unwrap().as_secs(), 300);
+        assert_eq!(args.output.unwrap(), PathBuf::from("custom.wav"));
+        assert!(args.overwrite);
+        assert_eq!(args.name.as_deref(), Some("Standup"));
+    }
+    #[test]
     fn parses_duration_units_and_rejects_bad_values() {
         for (text, seconds) in [
             ("30s", 30),
@@ -131,7 +172,7 @@ mod tests {
     #[test]
     fn recording_defaults_and_flags() {
         let Cli {
-            command: Command::Record(args),
+            command: Some(Command::Record(args)),
         } = Cli::try_parse_from(["sensei", "record"]).unwrap()
         else {
             panic!()

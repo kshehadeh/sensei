@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{Capture, clock, devices};
+pub use macos::{Capture, clock, devices, move_to_trash};
 
 pub type Failure = Arc<Mutex<Option<String>>>;
 
@@ -35,6 +35,11 @@ pub fn devices() -> Result<Vec<Device>> {
 }
 
 #[cfg(not(target_os = "macos"))]
+pub fn move_to_trash(_: &std::path::Path) -> Result<()> {
+    anyhow::bail!("Moving recordings to the Trash is only supported on macOS")
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn clock() -> f64 {
     0.0
 }
@@ -44,6 +49,9 @@ pub struct Capture;
 
 #[cfg(not(target_os = "macos"))]
 impl Capture {
+    pub fn input_name(&self) -> Option<&str> {
+        None
+    }
     pub fn start(_: Source, _: Option<&str>, _: SyncSender<Packet>, _: Failure) -> Result<Self> {
         anyhow::bail!(
             "Audio capture currently requires macOS 15+. Windows and Linux backends are not implemented yet"

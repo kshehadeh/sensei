@@ -18,12 +18,11 @@ impl Output {
         let path = match path {
             Some(path) => expand_path(path)?,
             None => {
-                let home = dirs::home_dir()
-                    .context("Cannot locate your home directory; specify --output")?;
-                let downloads = home.join("Downloads");
-                std::fs::create_dir_all(&downloads)
-                    .context("Cannot create your Downloads directory")?;
-                downloads.join(format!(
+                let recordings = crate::paths::recordings_dir()
+                    .context("Cannot locate the recordings directory; specify --output")?;
+                std::fs::create_dir_all(&recordings)
+                    .with_context(|| format!("Cannot create {}", recordings.display()))?;
+                recordings.join(format!(
                     "sensei-{}.wav",
                     chrono::Local::now().format("%Y-%m-%d-%H%M%S")
                 ))
@@ -145,6 +144,43 @@ fn expand_path(path: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn default_destination_uses_sensei_recordings() {
+        if let Some(home) = std::env::var_os("SENSEI_TEST_HOME") {
+            let home = PathBuf::from(home);
+            let destination = home.join(".config/sensei/recordings");
+            assert_eq!(
+                crate::paths::discovery_dirs(),
+                vec![destination.clone(), home.join("Downloads")]
+            );
+            assert!(!destination.exists());
+            let output = Output::prepare(None, false).unwrap();
+            assert_eq!(output.path().parent(), Some(destination.as_path()));
+            assert!(destination.is_dir());
+            drop(output);
+            assert_eq!(std::fs::read_dir(destination).unwrap().count(), 0);
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "output::tests::default_destination_uses_sensei_recordings",
+                "--nocapture",
+            ])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("SENSEI_TEST_HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 
     #[test]
     fn default_names_are_unique_and_always_inside_destination() {
