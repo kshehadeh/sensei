@@ -78,7 +78,7 @@ monochrome theme that uses bold, dim, and reverse video instead.
 | x | Dismiss a recording failure banner |
 | a | Add or update a custom metadata key/value pair on the selected recording |
 | i | Import a WAV by path (no copy or move) |
-| r | Refresh library: discover recordings in the recordings directory and Downloads |
+| r | Refresh library: discover recordings in the recordings folder |
 | PgUp / PgDn | Scroll recording details |
 | q / Ctrl+C | Quit; during capture, confirm stopping and saving first |
 | Esc | Cancel a dialog, dismiss a failure banner, or quit when neither is open |
@@ -91,34 +91,47 @@ manager or shortcut for deleting individual entries. Metadata changes never
 modify the audio file.
 
 **Refresh library** (`r`) reloads the catalog and discovers default-named Sensei
-WAVs in `~/.config/sensei/recordings` and `~/Downloads`, including recordings made
-outside the current workspace. It does not move files or search other folders.
+WAVs in the [recordings folder](#recordings-folder).
 
 Names are stored in the catalog, not in the WAV or file name. Clear a name to
 show the file name again. Deletion requires `y`; Enter does not confirm it.
 Audio can be restored from Finder's Trash, but removed metadata is not restored.
 Missing files can be removed from the catalog. Files being recorded cannot be deleted.
 
-TUI recordings use the default microphone, `~/.config/sensei/recordings` destination, and six-hour
+TUI recordings use the default microphone, recordings folder, and six-hour
 limit. Use the CLI flags below for a custom device, path, or duration. Capture
 runs independently of rendering, so browsing and annotation remain available
 while recording. macOS permission prompts may still require a response before
 capture starts or a pending stop can finish.
 
+### Recordings folder
+
+Sensei scans `~/.config/sensei/recordings` on startup and refresh, and saves new
+recordings there by default. To use a different folder, create
+`~/.config/sensei/config.toml` with:
+
+```toml
+recordings_dir = "~/Audio Recordings"
+```
+
+Paths can be absolute or relative to your home directory. Press `r` to pick up
+the change in an open workspace. The folder is created when you first record to
+it. Existing catalog entries and files stay in place; use `i` to import an
+uncataloged WAV from another folder. The CLI `--output` flag still overrides
+the destination for an individual recording.
+
 ### Recording catalog
 
 Sensei keeps its SQLite catalog at **`~/.config/sensei/sensei.db`**, including on
 macOS. SQLite is bundled; no database server or separate SQLite installation is
-required. New WAVs are stored under `~/.config/sensei/recordings` unless
-`--output` specifies another destination. Existing files are not relocated.
+required.
 
 - New CLI and TUI captures are cataloged after the WAV is saved, including
   recoverable partial recordings. A catalog failure reports the saved audio
   path without deleting the WAV; import the path to retry.
 - Opening the workspace or pressing `r` discovers valid WAVs named
   `sensei-YYYY-MM-DD-HHMMSS.wav` (including numeric collision suffixes) directly
-  inside `~/.config/sensei/recordings` and `~/Downloads`. Other names and
-  directories are not scanned.
+  inside the recordings folder. Subdirectories are not scanned.
 - Import custom-named or relocated files with `i`. Reimporting the same resolved
   path does not create duplicates. Imports reference the file in place.
 - Older default-named files use their filename's local timestamp. Other imports
@@ -155,8 +168,8 @@ sensei record --output session.wav --overwrite
 ```
 
 - Default source: `both`, mixed into a single stereo, 48 kHz, 16-bit PCM WAV.
-- Default destination: `~/.config/sensei/recordings/sensei-YYYY-MM-DD-HHMMSS.wav`,
-  using your local time. The recordings directory is created if necessary.
+- Default filename: `sensei-YYYY-MM-DD-HHMMSS.wav`, using your local time,
+  in the [recordings folder](#recordings-folder).
 - `--name` sets an optional catalog display name without changing the file name.
 - Timestamp collisions get a numeric suffix, never overwrite another recording.
 - `--output` accepts an absolute or relative `.wav` path. Its parent must exist.
@@ -226,7 +239,7 @@ Live capture also needs manual permission and hardware checks:
 4. Stop with Ctrl+C and check the file opens normally.
 5. Deny each permission and verify the error, with no existing file replaced.
 6. Unplug a selected microphone during recording and check the partial WAV.
-7. Repeat recording twice without `--output`; check distinct files in Downloads.
+7. Repeat recording twice without `--output`; check distinct files in the recordings folder.
 
 ## CI and releases
 

@@ -205,10 +205,10 @@ impl RecordingTab {
     fn refresh(&mut self, discover: bool) -> Result<()> {
         let id = self.current().map(|r| r.id);
         if discover {
-            for directory in crate::paths::discovery_dirs() {
-                if let Err(error) = self.catalog.discover(&directory) {
-                    self.notify(Tone::Error, format!("Discovery failed: {error:#}"));
-                }
+            let discovery = crate::paths::recordings_dir()
+                .and_then(|directory| self.catalog.discover(&directory));
+            if let Err(error) = discovery {
+                self.notify(Tone::Error, format!("Discovery failed: {error:#}"));
             }
         }
         self.recordings = self.catalog.list()?;
@@ -956,7 +956,7 @@ impl RecordingTab {
                 );
                 frame.render_widget(
                     Paragraph::new(
-                        "Saves to ~/.config/sensei/recordings\n48 kHz stereo WAV · up to 6 hours",
+                        "Saves to your recordings folder\n48 kHz stereo WAV · up to 6 hours",
                     )
                     .style(theme.muted()),
                     destination,

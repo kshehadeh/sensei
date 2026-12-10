@@ -1,27 +1,45 @@
-use anyhow::{Context, Result};
-use std::path::PathBuf;
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use std::{fs, io, path::PathBuf};
+
+const CONFIG_DIR: &str = ".config/sensei";
+
+#[derive(Deserialize)]
+struct Config {
+    recordings_dir: Option<PathBuf>,
+}
+
+fn home_dir() -> Result<PathBuf> {
+    dirs::home_dir().context("Cannot locate your home directory")
+}
 
 /// Sensei's configuration directory: `~/.config/sensei`, on every platform.
 pub fn sensei_dir() -> Result<PathBuf> {
-    Ok(dirs::home_dir()
-        .context("Cannot locate your home directory")?
-        .join(".config/sensei"))
+    Ok(home_dir()?.join(CONFIG_DIR))
 }
 
-/// Default destination for new recordings: `~/.config/sensei/recordings`.
+/// Folder used for discovery and new recordings. Defaults to `~/.config/sensei/recordings`.
 pub fn recordings_dir() -> Result<PathBuf> {
-    Ok(sensei_dir()?.join("recordings"))
-}
-
-/// Folders scanned for default-named recordings. Downloads stays in the list
-/// so recordings made before the default moved remain discoverable.
-pub fn discovery_dirs() -> Vec<PathBuf> {
-    let mut dirs = vec![];
-    if let Ok(recordings) = recordings_dir() {
-        dirs.push(recordings);
-    }
-    if let Some(home) = dirs::home_dir() {
-        dirs.push(home.join("Downloads"));
-    }
-    dirs
+    let home = home_dir()?;
+    let config_dir = home.join(CONFIG_DIR);
+    let default = config_dir.join("recordings");
+    let config_path = config_dir.join("config.toml");
+    let contents = match fs::read_to_string(&config_path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(default),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Cannot read {}", config_path.display()));
+        }
+    };
+    let config: Config = toml::from_str(&contents)
+        .with_context(|| format!("Cannot parse {}", config_path.display()))?;
+    let Some(path) = config.recordings_dir else {
+        return Ok(default);
+    };
+    ensure!(
+        !path.as_os_str().is_empty(),
+        "recordings_dir in {} must not be empty",
+        config_path.display()
+    );
+    Ok(home.join(path.strip_prefix("~").unwrap_or(&path)))
 }

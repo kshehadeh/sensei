@@ -19,7 +19,7 @@ impl Output {
             Some(path) => expand_path(path)?,
             None => {
                 let recordings = crate::paths::recordings_dir()
-                    .context("Cannot locate the recordings directory; specify --output")?;
+                    .context("Cannot determine the recordings directory; specify --output")?;
                 std::fs::create_dir_all(&recordings)
                     .with_context(|| format!("Cannot create {}", recordings.display()))?;
                 recordings.join(format!(
@@ -145,32 +145,45 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[cfg(unix)]
     #[test]
-    fn default_destination_uses_sensei_recordings() {
+    fn automatic_destination_uses_default_or_configured_recordings_dir() {
         if let Some(home) = std::env::var_os("SENSEI_TEST_HOME") {
             let home = PathBuf::from(home);
-            let destination = home.join(".config/sensei/recordings");
-            assert_eq!(
-                crate::paths::discovery_dirs(),
-                vec![destination.clone(), home.join("Downloads")]
-            );
+            let config_dir = home.join(".config/sensei");
+            let default = config_dir.join("recordings");
+            assert_eq!(crate::paths::recordings_dir().unwrap(), default);
+            assert!(!default.exists());
+            let output = Output::prepare(None, false).unwrap();
+            assert_eq!(output.path().parent(), Some(default.as_path()));
+            assert!(default.is_dir());
+            drop(output);
+
+            let config = config_dir.join("config.toml");
+            std::fs::write(&config, "recordings_dir = '~/Audio Recordings'\n").unwrap();
+            let destination = home.join("Audio Recordings");
+            assert_eq!(crate::paths::recordings_dir().unwrap(), destination);
             assert!(!destination.exists());
             let output = Output::prepare(None, false).unwrap();
             assert_eq!(output.path().parent(), Some(destination.as_path()));
             assert!(destination.is_dir());
             drop(output);
             assert_eq!(std::fs::read_dir(destination).unwrap().count(), 0);
+
+            std::fs::write(&config, "recordings_dir = 123\n").unwrap();
+            let error = Output::prepare(None, false).err().unwrap();
+            assert!(format!("{error:#}").contains("Cannot parse"));
+            assert!(Output::prepare(Some(&home.join("explicit.wav")), false).is_ok());
             return;
         }
         let home = tempfile::tempdir().unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "output::tests::default_destination_uses_sensei_recordings",
+                "output::tests::automatic_destination_uses_default_or_configured_recordings_dir",
                 "--nocapture",
             ])
             .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
             .env("SENSEI_TEST_HOME", home.path())
             .output()
             .unwrap();

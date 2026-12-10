@@ -58,7 +58,7 @@ pub struct RecordArgs {
     /// Sources to record (both are mixed into one stereo file)
     #[arg(long, value_enum, default_value = "both")]
     pub source: Source,
-    /// Destination WAV file; defaults to ~/.config/sensei/recordings/sensei-<timestamp>.wav
+    /// Destination WAV file; otherwise saves in the recordings folder (default: ~/.config/sensei/recordings)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
     /// Display name shown in the workspace (the file name is unchanged)
