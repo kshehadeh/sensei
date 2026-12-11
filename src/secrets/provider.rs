@@ -181,6 +181,8 @@ pub struct Preset {
 pub struct Definition {
     pub name: &'static str,
     pub display_name: &'static str,
+    /// What happens to deleted items.
+    pub deletion: &'static str,
     /// Choose and verify a vault, returning the settings to save.
     pub setup: fn(&mut dyn SetupUi, &Preset, Control) -> Result<Settings>,
     pub open: fn(&Settings, Control) -> Result<Box<dyn Provider>>,

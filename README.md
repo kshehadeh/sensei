@@ -106,8 +106,9 @@ monochrome theme that uses bold, dim, and reverse video instead.
 | q / Ctrl+C | Quit; during capture, confirm stopping and saving first |
 | Esc | Cancel a dialog, dismiss a failure banner, or quit when neither is open |
 
-In an input dialog, type or paste to append, Backspace to remove, and Ctrl+U to
-clear a field. Line breaks around a paste are dropped, and pasted text never
+Input fields everywhere support the usual editing keys: arrows, Home/End, and
+Alt or Ctrl with ←/→ to move by word; Backspace, Delete, Ctrl+W to delete a word,
+and Ctrl+U to clear the field. Line breaks around a paste are dropped, and pasted text never
 triggers shortcuts in terminals that support bracketed paste. Tab switches fields; Enter advances from key to value, then saves.
 Ctrl+S also saves metadata. Metadata is displayed in the right details pane.
 Use `a` with an existing key to update its value. There is no separate metadata
@@ -317,8 +318,8 @@ sensei secrets pull api-token | pbcopy
 ```
 
 This is being ported from [store](https://github.com/kshehadeh/store) in stages.
-Both tools use the same items, so they can be used side by side. Renaming and
-editing are still only in `store`.
+Both tools use the same items, so they can be used side by side. Renaming many
+items with a coding agent is still only in `store`.
 
 ### Secrets tab
 
@@ -330,10 +331,24 @@ load when you first open the tab, so recording never asks for access to it.
 | Enter | Pull: show text, choose a field to show, or save a file or folder |
 | c | Copy text while viewing it, exactly as stored |
 | o | Open the item in 1Password |
+| n | Add a file, folder, or text, then name it and add a description and tags |
+| e | Rename |
+| a | Edit the description and tags |
+| u | Replace the content of an item that Sensei or `store` added |
+| d / Delete | Delete, after confirming with `y` |
 | / | Filter by words, or by tag with `tag:project/api`; Enter keeps the filter |
 | v / s | Group by tag or type / choose the sort order (both are remembered) |
 | r | Refresh |
 | Esc | Cancel what is running, clear the filter, or quit |
+
+To choose a file or folder, type to filter, use ← and → to move between folders,
+or paste or drop a path. Dotfiles are shown. Text is hidden as you enter it:
+Ctrl+T shows it, Ctrl+J adds a line, and Enter continues.
+
+If a change fails, its dialog comes back with everything you entered. Items are
+read again before each change, so one that changed elsewhere is not overwritten.
+Adding never replaces an existing item. Leaving while a change is being saved asks
+first, because stopping it may or may not undo it.
 
 Movement keys match the Recording tab. The list and details show metadata only;
 contents are read when you pull an item and forgotten when you close it. Copied

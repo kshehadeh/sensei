@@ -3,6 +3,7 @@
 //! must carry only a command's result.
 
 use super::{
+    editor::TextField,
     theme::theme,
     widgets::{self, Hint, heading, printable, truncate},
 };
@@ -33,7 +34,7 @@ pub fn line(title: &str, default: &str) -> Result<String> {
     run(&mut LineInput {
         title: title.into(),
         default: default.into(),
-        value: String::new(),
+        value: TextField::default(),
     })
 }
 
@@ -41,7 +42,7 @@ pub fn line(title: &str, default: &str) -> Result<String> {
 pub fn secret(title: &str) -> Result<Zeroizing<String>> {
     run(&mut SecretInput {
         title: title.into(),
-        value: Zeroizing::default(),
+        value: TextField::default(),
         shown: false,
         problem: None,
     })
@@ -158,7 +159,7 @@ fn question(frame: &mut Frame, area: Rect, title: &str) -> Rect {
 struct Picker<'a> {
     title: &'a str,
     options: &'a [String],
-    filter: String,
+    filter: TextField,
     /// Indexes of the options that match the filter.
     shown: Vec<usize>,
     selected: ListState,
@@ -169,7 +170,7 @@ impl<'a> Picker<'a> {
         let mut picker = Self {
             title,
             options,
-            filter: String::new(),
+            filter: TextField::default(),
             shown: vec![],
             selected: ListState::default(),
         };
@@ -212,9 +213,7 @@ impl Prompt for Picker<'_> {
             KeyCode::Home => self.step(isize::MIN),
             KeyCode::End => self.step(isize::MAX),
             _ => {
-                let before = self.filter.clone();
-                widgets::edit_text(&mut self.filter, key);
-                if self.filter != before {
+                if self.filter.key(key) {
                     self.refresh();
                 }
             }
@@ -223,7 +222,7 @@ impl Prompt for Picker<'_> {
     }
 
     fn paste(&mut self, text: &str) {
-        widgets::paste_line(&mut self.filter, text);
+        self.filter.paste_line(text);
         self.refresh();
     }
 
@@ -284,7 +283,7 @@ impl Prompt for Picker<'_> {
 struct LineInput {
     title: String,
     default: String,
-    value: String,
+    value: TextField,
 }
 
 impl Prompt for LineInput {
@@ -299,12 +298,12 @@ impl Prompt for LineInput {
                 value.into()
             });
         }
-        widgets::edit_text(&mut self.value, key);
+        self.value.key(key);
         None
     }
 
     fn paste(&mut self, text: &str) {
-        widgets::paste_line(&mut self.value, text);
+        self.value.paste_line(text);
     }
 
     fn draw(&mut self, frame: &mut Frame, area: Rect) {
@@ -327,7 +326,7 @@ impl Prompt for LineInput {
 
 struct SecretInput {
     title: String,
-    value: Zeroizing<String>,
+    value: TextField,
     shown: bool,
     problem: Option<&'static str>,
 }
@@ -342,18 +341,18 @@ impl Prompt for SecretInput {
                 self.problem = Some("Enter some text first");
                 return None;
             }
-            return Some(std::mem::take(&mut self.value));
+            return Some(self.value.take());
         }
         if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.shown = !self.shown;
         } else {
-            widgets::edit_multiline(&mut self.value, key);
+            self.value.key_multiline(key);
         }
         None
     }
 
     fn paste(&mut self, text: &str) {
-        self.problem = widgets::paste_multiline(&mut self.value, text).err();
+        self.problem = self.value.paste_multiline(text).err();
     }
 
     fn draw(&mut self, frame: &mut Frame, area: Rect) {
@@ -448,7 +447,7 @@ mod tests {
         let mut input = LineInput {
             title: "Save file to".into(),
             default: "./.env".into(),
-            value: String::new(),
+            value: TextField::default(),
         };
         assert!(screen(&mut input, 60, 20).contains("./.env"));
         assert_eq!(enter(&mut input).unwrap(), "./.env");
@@ -460,7 +459,7 @@ mod tests {
     fn secret_input_stays_hidden_until_asked() {
         let mut input = SecretInput {
             title: "Text to store".into(),
-            value: Zeroizing::default(),
+            value: TextField::default(),
             shown: false,
             problem: None,
         };
@@ -494,7 +493,7 @@ mod tests {
             screen(
                 &mut SecretInput {
                     title: "t".into(),
-                    value: Zeroizing::new("项目".repeat(200)),
+                    value: "项目".repeat(200).into(),
                     shown: true,
                     problem: Some("x"),
                 },

@@ -1,10 +1,13 @@
 //! The Secrets tab: browse a vault and retrieve what it holds.
 
+mod edit;
 mod job;
+mod picker;
 mod view;
 
 use super::{
-    feature::Feature,
+    editor::TextField,
+    feature::{Feature, QuitState},
     theme::theme,
     widgets::{self, Hint, Notice, Tone, display_path, field, heading, printable, truncate, width},
 };
@@ -19,6 +22,7 @@ use crate::secrets::{
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use edit::{Change, Changed, Edit, Step};
 use job::Job;
 pub(super) use job::WORKER_NAME;
 use ratatui::{
@@ -45,6 +49,8 @@ type OpenVault = Arc<dyn Fn(Control) -> Result<Box<dyn Provider>> + Send + Sync>
 struct Vault {
     /// The provider's name, such as "1Password".
     provider: &'static str,
+    /// What happens to deleted items.
+    deletion: &'static str,
     location: String,
     open: OpenVault,
 }
@@ -63,6 +69,9 @@ enum State {
 
 enum Modal {
     Help,
+    /// Confirm leaving while the vault is being changed.
+    Quit,
+    Edit(Edit),
     Group(usize),
     Sort {
         index: usize,
@@ -76,7 +85,7 @@ enum Modal {
         detail: Detail,
         content: Content,
         default: String,
-        value: String,
+        value: TextField,
     },
     Text {
         title: String,
@@ -91,6 +100,10 @@ enum Modal {
 enum Done {
     Items(Vec<Item>),
     Detail(Detail),
+    /// Metadata to edit.
+    Describe(Detail),
+    /// A change was made, and the items were listed again if possible.
+    Changed(Changed, Result<Vec<Item>>),
     Text {
         title: String,
         data: Zeroizing<Vec<u8>>,
@@ -102,6 +115,8 @@ enum Done {
 struct Running {
     label: &'static str,
     job: Job<Done>,
+    /// For a change to the vault, the dialog to show again if it fails.
+    change: Option<Edit>,
 }
 
 pub struct SecretsTab {
@@ -113,7 +128,7 @@ pub struct SecretsTab {
     state: State,
     items: Vec<Item>,
     view: View,
-    filter: String,
+    filter: TextField,
     /// Whether keys go to the filter field.
     filtering: bool,
     rows: Vec<Row>,
@@ -123,6 +138,10 @@ pub struct SecretsTab {
     running: Option<Running>,
     notice: Option<Notice>,
     quit: bool,
+    /// Quit once the running change has stopped.
+    quitting: bool,
+    /// Whether the user asked for the refresh that is running.
+    announce: bool,
     clipboard: Option<arboard::Clipboard>,
 }
 
@@ -132,14 +151,15 @@ fn connect(id: Option<&str>) -> Result<Option<(Vault, View)>> {
         return Ok(None);
     }
     let (id, connection): (&str, &Connection) = config.select(id)?;
-    let provider = secrets::definition(connection)?.display_name;
+    let definition = secrets::definition(connection)?;
     let mut location = secrets::describe(connection);
     if config.connections.len() > 1 {
         location = format!("{id}: {location}");
     }
     let connection = connection.clone();
     let vault = Vault {
-        provider,
+        provider: definition.display_name,
+        deletion: definition.deletion,
         location: printable(&location),
         open: Arc::new(move |control| secrets::open(&connection, control)),
     };
@@ -164,7 +184,7 @@ impl SecretsTab {
             state: State::Idle,
             items: vec![],
             view: View::default(),
-            filter: String::new(),
+            filter: TextField::default(),
             filtering: false,
             rows: vec![],
             selected: ListState::default(),
@@ -173,6 +193,8 @@ impl SecretsTab {
             running: None,
             notice: None,
             quit: false,
+            quitting: false,
+            announce: false,
             clipboard: None,
         }
     }
@@ -220,16 +242,95 @@ impl SecretsTab {
         label: &'static str,
         work: impl FnOnce(&dyn Provider, &Control) -> Result<Done> + Send + 'static,
     ) {
-        if let Some(running) = &self.running {
-            let busy = format!("Still {} · esc to cancel", running.label);
-            return self.notify(Tone::Info, busy);
+        if self.is_busy() {
+            return;
         }
         let Some(vault) = &self.vault else {
             return;
         };
         let open = vault.open.clone();
         let job = Job::start(move |control| work(open(control.clone())?.as_ref(), control));
-        self.running = Some(Running { label, job });
+        self.running = Some(Running {
+            label,
+            job,
+            change: None,
+        });
+    }
+
+    /// Whether something is running, after saying so.
+    fn is_busy(&mut self) -> bool {
+        if let Some(running) = &self.running {
+            let busy = format!("Still {} · esc to cancel", running.label);
+            self.notify(Tone::Info, busy);
+        }
+        self.running.is_some()
+    }
+
+    /// Make a change, then list the items again.
+    fn submit(&mut self, dialog: Edit, change: Change) {
+        if self.is_busy() {
+            self.modal = Some(Modal::Edit(dialog));
+            return;
+        }
+        self.run(change.label(), move |vault, control| {
+            let changed = change.apply(vault, control)?;
+            Ok(Done::Changed(changed, secrets::discover(vault, &[])))
+        });
+        if let Some(running) = &mut self.running {
+            running.change = Some(dialog);
+        }
+    }
+
+    fn changed(&mut self, changed: Changed, items: Result<Vec<Item>>) {
+        let mut tone = Tone::Success;
+        let mut message = changed.message;
+        if let Some(warning) = changed.warning {
+            tone = Tone::Warning;
+            message.push_str(&format!(" · {warning}"));
+        }
+        match items {
+            Ok(items) => {
+                let group = self.selection().map(|(_, group)| group);
+                // After a deletion, stay near where the item was.
+                let position = self.selected.selected();
+                self.items = items;
+                let Some(id) = changed.select else {
+                    self.arrange(None);
+                    self.select_near(position);
+                    return self.notify(tone, message);
+                };
+                let selected = Some((id.clone(), group.unwrap_or_default()));
+                self.arrange(selected.clone());
+                if self.current().is_none_or(|item| item.id != id) && !self.filter.is_empty() {
+                    // Never hide what was just changed.
+                    self.filter.clear();
+                    self.arrange(selected);
+                }
+            }
+            Err(error) => {
+                tone = Tone::Warning;
+                message.push_str(&format!(" · The list is out of date: {error:#}"));
+            }
+        }
+        self.notify(tone, message);
+    }
+
+    /// Finish a change that failed or was canceled.
+    fn change_failed(&mut self, dialog: Edit, error: &anyhow::Error) {
+        if error.is::<Cancelled>() {
+            // It may have been made anyway, so show what the vault holds now.
+            self.notify(
+                Tone::Warning,
+                "Canceled. Check the list: the vault may already have been changed",
+            );
+            if !self.quitting {
+                self.load();
+            }
+        } else {
+            self.notify(Tone::Error, format!("{error:#}"));
+            self.filtering = false;
+            self.modal = Some(Modal::Edit(dialog));
+        }
     }
 
     fn finish(&mut self, result: Result<Done>) {
@@ -241,11 +342,16 @@ impl SecretsTab {
                 let selected = self.selection();
                 self.items = items;
                 self.arrange(selected);
-                if !first {
+                if !first && std::mem::take(&mut self.announce) {
                     self.notify(Tone::Success, "Items refreshed");
                 }
             }
             Ok(Done::Detail(detail)) => self.pull_detail(detail),
+            Ok(Done::Describe(detail)) => {
+                self.filtering = false;
+                self.modal = Some(Modal::Edit(Edit::describe(detail)));
+            }
+            Ok(Done::Changed(changed, items)) => self.changed(changed, items),
             Ok(Done::Text { title, data }) => {
                 let text = std::str::from_utf8(&data);
                 let lossy = text.is_err();
@@ -294,7 +400,7 @@ impl SecretsTab {
                 self.filtering = false;
                 self.modal = Some(Modal::Destination {
                     default: name.clone(),
-                    value: String::new(),
+                    value: TextField::default(),
                     detail,
                     content,
                 });
@@ -342,6 +448,19 @@ impl SecretsTab {
         self.scroll = 0;
     }
 
+    /// Select the item at a list position, or the last one before it.
+    fn select_near(&mut self, position: Option<usize>) {
+        let is_item = |index: &usize| matches!(self.rows.get(*index), Some(Row::Item { .. }));
+        let near = position.and_then(|position| {
+            Some(position)
+                .filter(is_item)
+                .or_else(|| (0..position).rev().find(is_item))
+        });
+        if near.is_some() {
+            self.selected.select(near);
+        }
+    }
+
     /// Move by items, skipping group titles.
     fn step(&mut self, delta: isize) {
         let positions: Vec<usize> = (0..self.rows.len())
@@ -364,10 +483,10 @@ impl SecretsTab {
         self.scroll = 0;
     }
 
-    fn set_filter(&mut self, change: impl FnOnce(&mut String)) {
-        let before = self.filter.clone();
+    fn set_filter(&mut self, change: impl FnOnce(&mut TextField)) {
+        let before = self.filter.to_string();
         change(&mut self.filter);
-        if self.filter != before {
+        if *self.filter != *before {
             let selected = self.selection();
             self.arrange(selected);
         }
@@ -386,12 +505,14 @@ impl SecretsTab {
         match key.code {
             KeyCode::Esc => {
                 self.filtering = false;
-                self.set_filter(String::clear);
+                self.set_filter(TextField::clear);
             }
             KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab => self.filtering = false,
             KeyCode::Up => self.step(-1),
             KeyCode::Down => self.step(1),
-            _ => self.set_filter(|filter| widgets::edit_text(filter, key)),
+            _ => self.set_filter(|filter| {
+                filter.key(key);
+            }),
         }
     }
 
@@ -413,6 +534,16 @@ impl SecretsTab {
     }
 
     fn modal_key(&mut self, modal: Modal, key: KeyEvent) {
+        if let Modal::Edit(dialog) = modal {
+            // A problem stays visible until the next attempt or edit.
+            self.notice = None;
+            match dialog.key(key) {
+                Step::Stay(dialog) => self.modal = Some(Modal::Edit(dialog)),
+                Step::Close => {}
+                Step::Submit(dialog, change) => self.submit(dialog, change),
+            }
+            return;
+        }
         if key.code == KeyCode::Esc {
             return;
         }
@@ -428,7 +559,12 @@ impl SecretsTab {
             }
         };
         match modal {
-            Modal::Help => {}
+            Modal::Help | Modal::Edit(_) => {}
+            Modal::Quit => match key.code {
+                KeyCode::Char('y') => self.shutdown(),
+                KeyCode::Char('n') => {}
+                _ => self.modal = Some(Modal::Quit),
+            },
             Modal::Group(index) => {
                 if key.code == KeyCode::Enter {
                     let grouping = Grouping::ALL[index].0;
@@ -487,7 +623,7 @@ impl SecretsTab {
                     }
                 } else {
                     self.notice = None;
-                    widgets::edit_text(&mut value, key);
+                    value.key(key);
                 }
                 self.modal = Some(Modal::Destination {
                     detail,
@@ -554,21 +690,17 @@ impl SecretsTab {
             head,
         );
         if self.filtering || !self.filter.is_empty() {
-            let columns = usize::from(second.width.saturating_sub(3));
-            let shown = widgets::tail(&self.filter, columns);
-            let cursor = second.x + 2 + width(&shown) as u16;
-            let text = if self.filter.is_empty() {
-                Span::styled("text or tag:project", theme.muted())
-            } else {
-                Span::raw(shown)
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![Span::styled("/ ", theme.key()), text])),
-                second,
+            let [sign, text] =
+                Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(second);
+            frame.render_widget(Paragraph::new("/").style(theme.key()), sign);
+            let text = Rect { height: 1, ..text };
+            widgets::input_text(
+                frame,
+                text,
+                &self.filter,
+                "text or tag:project",
+                self.filtering,
             );
-            if self.filtering && second.width > 2 {
-                frame.set_cursor_position(Position::new(cursor, second.y));
-            }
         } else {
             frame.render_widget(
                 Paragraph::new(self.view.summary()).style(theme.muted()),
@@ -662,11 +794,11 @@ impl SecretsTab {
                 Line::styled("No secrets yet", theme.title()),
                 Line::default(),
                 Line::styled(
-                    "Items with a store/ tag appear here. Add one with:",
+                    "Items you add, or tag with store/ yourself, appear here.",
                     theme.muted(),
                 ),
-                Line::raw("sensei secrets keep PATH --name NAME"),
                 Line::default(),
+                action("n", "Add a file, folder, or text"),
                 action("r", "Refresh"),
             ],
         };
@@ -697,6 +829,21 @@ impl SecretsTab {
         };
         match &mut self.modal {
             None => {}
+            Some(Modal::Edit(dialog)) => {
+                let deletion = self.vault.as_ref().map_or("", |vault| vault.deletion);
+                dialog.draw(frame, area, deletion);
+            }
+            Some(Modal::Quit) => {
+                let tone = Some(Tone::Warning);
+                let inner = widgets::dialog(frame, area, "Stop and quit?", (64, 9), tone);
+                let text = vec![
+                    Line::raw("The vault is still being changed. If you quit now, the change"),
+                    Line::raw("may or may not be made."),
+                    Line::default(),
+                    Line::raw("y  Stop and quit       n / Esc  Keep going"),
+                ];
+                frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+            }
             Some(Modal::Help) => {
                 let lines = help_lines();
                 let size = (64, lines.len() as u16 + 3);
@@ -825,8 +972,15 @@ impl Feature for SecretsTab {
             self.notice = None;
         }
         if let Some(result) = self.running.as_ref().and_then(|run| run.job.result()) {
-            self.running = None;
-            self.finish(result);
+            let change = self.running.take().and_then(|running| running.change);
+            if matches!(self.modal, Some(Modal::Quit)) {
+                self.modal = None;
+            }
+            match (change, result) {
+                (Some(dialog), Err(error)) => self.change_failed(dialog, &error),
+                (_, result) => self.finish(result),
+            }
+            self.quit |= std::mem::take(&mut self.quitting);
         }
         Ok(())
     }
@@ -846,14 +1000,49 @@ impl Feature for SecretsTab {
                 if let Some(running) = &self.running {
                     running.job.cancel();
                 } else if !self.filter.is_empty() {
-                    self.set_filter(String::clear);
+                    self.set_filter(TextField::clear);
                 } else {
                     self.quit = true;
                 }
             }
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
-            KeyCode::Char('r') => self.load(),
+            KeyCode::Char('r') => {
+                self.announce = true;
+                self.load();
+            }
+            KeyCode::Char('n') if matches!(self.state, State::Ready) => {
+                if !self.is_busy() {
+                    self.modal = Some(Modal::Edit(Edit::add()));
+                }
+            }
+            KeyCode::Char('e' | 'u' | 'd') | KeyCode::Delete => {
+                let Some(item) = self.current().cloned() else {
+                    return Ok(());
+                };
+                if self.is_busy() {
+                    return Ok(());
+                }
+                let dialog = match key.code {
+                    KeyCode::Char('e') => Some(Edit::rename(&item)),
+                    KeyCode::Char('u') => Edit::replace(&item),
+                    _ => Some(Edit::Delete(item)),
+                };
+                match dialog {
+                    Some(dialog) => self.modal = Some(Modal::Edit(dialog)),
+                    None => self.notify(
+                        Tone::Warning,
+                        "Only files, folders, and text added by Sensei or store can be replaced",
+                    ),
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(id) = self.current().map(|item| item.id.clone()) {
+                    self.run("reading the item", move |vault, _| {
+                        vault.get_item(&id).map(Done::Describe)
+                    });
+                }
+            }
             KeyCode::Char('/') if !self.items.is_empty() => self.filtering = true,
             KeyCode::Char('v') if !self.items.is_empty() => {
                 let current = Grouping::ALL
@@ -884,10 +1073,14 @@ impl Feature for SecretsTab {
     }
 
     fn paste(&mut self, text: &str) {
+        self.modal = match self.modal.take() {
+            Some(Modal::Edit(dialog)) => Some(Modal::Edit(dialog.paste(text))),
+            modal => modal,
+        };
         match &mut self.modal {
-            Some(Modal::Destination { value, .. }) => widgets::paste_line(value, text),
+            Some(Modal::Destination { value, .. }) => value.paste_line(text),
             None if self.filtering => {
-                self.set_filter(|filter| widgets::paste_line(filter, text));
+                self.set_filter(|filter| filter.paste_line(text));
             }
             _ => {}
         }
@@ -937,6 +1130,8 @@ impl Feature for SecretsTab {
         const CANCEL: Hint = ("esc", "cancel");
         match &self.modal {
             Some(Modal::Help) => return (vec![], vec![("esc", "close")]),
+            Some(Modal::Edit(dialog)) => return dialog.hints(),
+            Some(Modal::Quit) => return (vec![("y", "stop & quit"), ("n", "keep going")], vec![]),
             Some(Modal::Group(_)) => return (vec![("↑↓", "choose"), ("⏎", "apply")], vec![CANCEL]),
             Some(Modal::Sort { .. }) => {
                 return (
@@ -974,8 +1169,17 @@ impl Feature for SecretsTab {
         if !self.items.is_empty() {
             hints.push(("/", "filter"));
         }
+        if matches!(self.state, State::Ready) {
+            hints.push(("n", "add"));
+        }
         if self.current().is_some() {
-            hints.push(("o", "open"));
+            hints.extend([
+                ("e", "rename"),
+                ("a", "details"),
+                ("d", "delete"),
+                ("o", "open"),
+                ("u", "replace"),
+            ]);
         }
         if !self.items.is_empty() {
             hints.extend([("v", "view"), ("s", "sort")]);
@@ -1032,6 +1236,34 @@ impl Feature for SecretsTab {
 
     fn take_quit_request(&mut self) -> bool {
         std::mem::take(&mut self.quit)
+    }
+
+    fn quit_state(&self) -> QuitState {
+        match &self.running {
+            Some(running) if running.change.is_some() => {
+                if self.quitting {
+                    QuitState::Finishing
+                } else {
+                    QuitState::Confirm
+                }
+            }
+            // Anything else can be stopped without consequences.
+            _ => QuitState::Ready,
+        }
+    }
+
+    fn confirm_quit(&mut self) {
+        self.modal = Some(Modal::Quit);
+    }
+
+    fn shutdown(&mut self) {
+        match &self.running {
+            Some(running) => {
+                running.job.cancel();
+                self.quitting = true;
+            }
+            None => self.quit = true,
+        }
     }
 }
 
@@ -1146,6 +1378,11 @@ fn help_lines() -> Vec<Line<'static>> {
         row("⏎", "Pull: show text, or save a file or folder"),
         row("c", "Copy text while viewing it"),
         row("o", "Open the item in its own app"),
+        row("n", "Add a file, folder, or text"),
+        row("e", "Rename"),
+        row("a", "Edit description and tags"),
+        row("u", "Replace content"),
+        row("d  Delete", "Delete"),
         Line::default(),
         heading("List", None),
         row("↑↓  j k", "Select an item"),

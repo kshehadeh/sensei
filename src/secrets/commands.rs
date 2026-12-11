@@ -5,7 +5,7 @@ use super::{
     config::{self, Config, Connection},
     console::Console,
     definition, describe, discover, host, human_size,
-    keep::{self, Keep, Source},
+    keep::{self, Keep, Source, Target},
     labels, open,
     provider::{self, Check, Item, PROVIDERS, Preset, Provider, SetupUi},
     pull::{self, Content},
@@ -385,6 +385,7 @@ fn keep(connection: Option<&str>, args: KeepArgs) -> Result<()> {
         source,
         tags: args.tags,
         description: args.description,
+        target: Target::Named,
     };
     let kept = keep::keep(session.vault.as_ref(), request, &session.control)?;
     println!(

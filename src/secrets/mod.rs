@@ -5,6 +5,7 @@ mod archive;
 mod commands;
 pub mod config;
 mod console;
+pub mod edit;
 pub mod keep;
 mod onepassword;
 mod process;
@@ -15,7 +16,7 @@ pub mod tags;
 
 pub use commands::run;
 pub use process::{Cancelled, Control};
-pub use restore::resolve as resolve_destination;
+pub use restore::{absolute as absolute_path, resolve as resolve_destination};
 
 use anyhow::{Context, Result, ensure};
 use provider::{Item, Kind, Provider};
@@ -144,7 +145,7 @@ fn safe_file_name(name: &str) -> String {
     }
 }
 
-fn human_size(bytes: u64) -> String {
+pub fn human_size(bytes: u64) -> String {
     let mut size = bytes as f64;
     let mut unit = "B";
     for next in ["KiB", "MiB", "GiB"] {

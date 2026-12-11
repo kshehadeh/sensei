@@ -5,6 +5,7 @@ use anyhow::{bail, ensure};
 use ratatui::backend::TestBackend;
 use std::{
     cell::{Cell, RefCell},
+    io::Read,
     sync::Mutex,
     time::Duration,
 };
@@ -16,6 +17,11 @@ struct FakeVault(Arc<Mutex<Behavior>>);
 #[derive(Default)]
 struct Behavior {
     items: Vec<Item>,
+    description: String,
+    /// What was last stored.
+    content: String,
+    /// Fail calls with this name only, or all calls when it is empty.
+    fail_on: &'static str,
     fail: Option<&'static str>,
     /// Block until cancelled, like an unanswered approval prompt.
     block: bool,
@@ -32,8 +38,9 @@ impl FakeProvider {
         let block = {
             let mut vault = self.vault.0.lock().unwrap();
             vault.calls.push(name.into());
-            if let Some(problem) = vault.fail {
-                bail!(problem);
+            match vault.fail {
+                Some(problem) if name.contains(vault.fail_on) => bail!(problem),
+                _ => {}
             }
             vault.block
         };
@@ -59,7 +66,7 @@ impl Provider for FakeProvider {
         let item = vault.items.iter().find(|item| item.id == id);
         Ok(Detail {
             item: item.unwrap().clone(),
-            description: String::new(),
+            description: vault.description.clone(),
             file_name: Some("notes.txt".into()),
             fields: ["username", "password"]
                 .map(|name| Field {
@@ -85,26 +92,67 @@ impl Provider for FakeProvider {
     fn item_link(&self, _: &str) -> Result<String> {
         bail!("no link")
     }
-    fn create_document(&self, _: Document) -> Result<Created> {
-        unreachable!()
+    fn create_document(&self, mut document: Document) -> Result<Created> {
+        let mut content = String::new();
+        document.content.read_to_string(&mut content)?;
+        self.create(document.title, Kind::Document, document.tags, &content)
     }
-    fn update_document(&self, _: &str, _: Document) -> Result<()> {
-        unreachable!()
+    fn update_document(&self, id: &str, mut document: Document) -> Result<()> {
+        let mut content = String::new();
+        document.content.read_to_string(&mut content)?;
+        self.change(id, "update", |item| item.tags = document.tags.to_vec())?;
+        self.vault.0.lock().unwrap().content = content;
+        Ok(())
     }
-    fn create_note(&self, _: Note) -> Result<Created> {
-        unreachable!()
+    fn create_note(&self, note: Note) -> Result<Created> {
+        self.create(note.title, Kind::Note, note.tags, note.text)
     }
-    fn update_note(&self, _: &str, _: Note) -> Result<()> {
-        unreachable!()
+    fn update_note(&self, id: &str, note: Note) -> Result<()> {
+        self.change(id, "update", |item| item.tags = note.tags.to_vec())?;
+        self.vault.0.lock().unwrap().content = note.text.into();
+        Ok(())
     }
-    fn rename_item(&self, _: &str, _: &str) -> Result<()> {
-        unreachable!()
+    fn rename_item(&self, id: &str, title: &str) -> Result<()> {
+        self.change(id, "rename", |item| item.title = title.into())
     }
-    fn delete_item(&self, _: &str) -> Result<()> {
-        unreachable!()
+    fn delete_item(&self, id: &str) -> Result<()> {
+        self.call("delete")?;
+        self.vault
+            .0
+            .lock()
+            .unwrap()
+            .items
+            .retain(|item| item.id != id);
+        Ok(())
     }
-    fn update_metadata(&self, _: &str, _: Option<&str>, _: &[String]) -> Result<()> {
-        unreachable!()
+    fn update_metadata(&self, id: &str, text: Option<&str>, tags: &[String]) -> Result<()> {
+        self.change(id, "metadata", |item| item.tags = tags.to_vec())?;
+        if let Some(text) = text {
+            self.vault.0.lock().unwrap().description = text.into();
+        }
+        Ok(())
+    }
+}
+
+impl FakeProvider {
+    fn create(&self, title: &str, kind: Kind, tags: &[String], content: &str) -> Result<Created> {
+        self.call("create")?;
+        let mut vault = self.vault.0.lock().unwrap();
+        let id = format!("new{}", vault.items.len());
+        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        vault.items.push(item(&id, title, kind, &tags));
+        vault.content = content.into();
+        Ok(Created {
+            id: Some(id),
+            incomplete: None,
+        })
+    }
+
+    fn change(&self, id: &str, name: &str, change: impl FnOnce(&mut Item)) -> Result<()> {
+        self.call(name)?;
+        let mut vault = self.vault.0.lock().unwrap();
+        change(vault.items.iter_mut().find(|item| item.id == id).unwrap());
+        Ok(())
     }
 }
 
@@ -117,7 +165,12 @@ fn item(id: &str, title: &str, kind: Kind, tags: &[&str]) -> Item {
     Item {
         id: id.into(),
         title: title.into(),
-        category: "Login".into(),
+        category: if kind == Kind::Fields {
+            "Login"
+        } else {
+            "Other"
+        }
+        .into(),
         kind,
         tags: tags.iter().map(|tag| tag.to_string()).collect(),
         created: None,
@@ -153,6 +206,7 @@ fn tab() -> (FakeVault, SecretsTab) {
             });
             let vault = Vault {
                 provider: "Test",
+                deletion: "Deleted items are gone.",
                 location: "Test vault".into(),
                 open,
             };
@@ -418,6 +472,11 @@ fn every_layout_renders_safely() -> Result<()> {
             ensure!(!shown.contains('\u{1b}'));
             for modal in [
                 Modal::Help,
+                Modal::Quit,
+                Modal::Edit(Edit::add()),
+                Modal::Edit(Edit::rename(&detail.item)),
+                Modal::Edit(Edit::describe(detail.clone())),
+                Modal::Edit(Edit::Delete(detail.item.clone())),
                 Modal::Group(0),
                 Modal::Sort {
                     index: 3,
@@ -431,7 +490,7 @@ fn every_layout_renders_safely() -> Result<()> {
                     detail: detail.clone(),
                     content: Content::File("x".into()),
                     default: "x".into(),
-                    value: "项目/".repeat(60),
+                    value: "项目/".repeat(60).into(),
                 },
                 Modal::Text {
                     title: "title ".repeat(40),
@@ -446,4 +505,274 @@ fn every_layout_renders_safely() -> Result<()> {
         }
     }
     Ok(())
+}
+
+const MANAGED: &str = "store/meta/managed/v1";
+
+fn control(tab: &mut SecretsTab, ch: char) {
+    tab.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL))
+        .unwrap();
+}
+
+/// The note in the text field or dialog, or an empty string.
+fn notice(tab: &SecretsTab) -> &str {
+    tab.notice.as_ref().map_or("", |notice| &notice.text)
+}
+
+fn calls(vault: &FakeVault) -> Vec<String> {
+    std::mem::take(&mut vault.0.lock().unwrap().calls)
+}
+
+#[test]
+fn adds_hidden_text_and_selects_it() {
+    let (vault, mut tab) = loaded();
+    press(&mut tab, KeyCode::Char('/'));
+    type_text(&mut tab, "login");
+    press(&mut tab, KeyCode::Enter);
+    press(&mut tab, KeyCode::Char('n'));
+    press(&mut tab, KeyCode::Up);
+    press(&mut tab, KeyCode::Enter);
+    press(&mut tab, KeyCode::Enter);
+    assert!(screen(&mut tab, 100, 30).contains("Enter some text first"));
+    tab.paste("s3cr3t\r");
+    type_text(&mut tab, "two");
+    assert!(!screen(&mut tab, 100, 30).contains("s3cr3t"));
+    control(&mut tab, 't');
+    assert!(screen(&mut tab, 100, 30).contains("s3cr3t"));
+    press(&mut tab, KeyCode::Enter);
+    let shown = screen(&mut tab, 100, 30);
+    assert!(
+        shown.contains("text · 10 B") && !shown.contains("s3cr3t"),
+        "{shown}"
+    );
+    // Saving needs a name, and nothing entered is lost on the way.
+    type_text(&mut tab, "   ");
+    control(&mut tab, 's');
+    settle(&mut tab);
+    assert!(
+        tab.footer_notice()
+            .unwrap()
+            .text
+            .contains("name is required")
+    );
+    control(&mut tab, 'u');
+    type_text(&mut tab, "new token");
+    press(&mut tab, KeyCode::Enter);
+    type_text(&mut tab, "About it");
+    press(&mut tab, KeyCode::Tab);
+    type_text(&mut tab, "team/web, x,");
+    press(&mut tab, KeyCode::Enter);
+    settle(&mut tab);
+    assert!(!tab.has_modal(), "{}", notice(&tab));
+    assert_eq!(notice(&tab), "Added new token (text, 10 B)");
+    // The filter would have hidden it.
+    assert!(tab.filter.is_empty());
+    let added = tab.current().unwrap();
+    assert_eq!(added.title, "new token");
+    assert_eq!(labels(added), ["team/web", "x"]);
+    assert_eq!(vault.0.lock().unwrap().content, "s3cr3t\ntwo");
+}
+
+#[test]
+fn adds_a_chosen_file_and_keeps_entries_after_a_failure() {
+    let (vault, mut tab) = loaded();
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["one.txt", "login"] {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+    press(&mut tab, KeyCode::Char('n'));
+    press(&mut tab, KeyCode::Enter);
+    tab.paste(dir.path().join("one.txt").to_str().unwrap());
+    assert!(screen(&mut tab, 100, 30).contains("one.txt"));
+    // Going back and choosing again replaces the suggested name.
+    press(&mut tab, KeyCode::Esc);
+    tab.paste(dir.path().join("login").to_str().unwrap());
+    press(&mut tab, KeyCode::Tab);
+    type_text(&mut tab, "My description");
+    control(&mut tab, 's');
+    settle(&mut tab);
+    let failed = screen(&mut tab, 100, 30);
+    assert!(
+        notice(&tab).contains("\"login\" already exists"),
+        "{failed}"
+    );
+    assert!(failed.contains("My description"), "{failed}");
+    press(&mut tab, KeyCode::BackTab);
+    type_text(&mut tab, "-2");
+    vault.0.lock().unwrap().fail = Some("offline");
+    vault.0.lock().unwrap().fail_on = "create";
+    control(&mut tab, 's');
+    settle(&mut tab);
+    assert_eq!(notice(&tab), "offline");
+    vault.0.lock().unwrap().fail = None;
+    control(&mut tab, 's');
+    settle(&mut tab);
+    assert_eq!(tab.current().unwrap().title, "login-2");
+    assert_eq!(vault.0.lock().unwrap().content, "login");
+}
+
+#[test]
+fn replaces_only_managed_content_after_confirmation() {
+    let (vault, mut tab) = loaded();
+    press(&mut tab, KeyCode::End);
+    press(&mut tab, KeyCode::Char('u'));
+    assert!(!tab.has_modal());
+    assert!(notice(&tab).starts_with("Only files"));
+    vault.0.lock().unwrap().items[2].tags.push(MANAGED.into());
+    press(&mut tab, KeyCode::Char('r'));
+    settle(&mut tab);
+    press(&mut tab, KeyCode::Char('u'));
+    tab.paste("new");
+    press(&mut tab, KeyCode::Enter);
+    let shown = screen(&mut tab, 100, 30);
+    assert!(
+        shown.contains("Replace content?") && shown.contains("text · 3 B"),
+        "{shown}"
+    );
+    press(&mut tab, KeyCode::Enter);
+    press(&mut tab, KeyCode::Esc);
+    press(&mut tab, KeyCode::Enter);
+    calls(&vault);
+    press(&mut tab, KeyCode::Char('y'));
+    settle(&mut tab);
+    assert_eq!(calls(&vault), ["get", "update", "list"]);
+    assert_eq!(vault.0.lock().unwrap().content, "new");
+    assert_eq!(
+        (current(&tab), labels(tab.current().unwrap())),
+        ("n", vec!["x"])
+    );
+
+    // The item is checked again in case it changed since it was listed.
+    press(&mut tab, KeyCode::Char('u'));
+    tab.paste("newer");
+    press(&mut tab, KeyCode::Enter);
+    vault.0.lock().unwrap().items[2].title = "renamed elsewhere".into();
+    press(&mut tab, KeyCode::Char('y'));
+    settle(&mut tab);
+    assert!(notice(&tab).contains("changed"), "{}", notice(&tab));
+    assert_eq!(vault.0.lock().unwrap().content, "new");
+}
+
+#[test]
+fn renames_and_edits_details() {
+    let (vault, mut tab) = loaded();
+    vault.0.lock().unwrap().description = "line one\nline two".into();
+    press(&mut tab, KeyCode::Down);
+    press(&mut tab, KeyCode::Char('e'));
+    press(&mut tab, KeyCode::Home);
+    type_text(&mut tab, "z ");
+    press(&mut tab, KeyCode::Enter);
+    settle(&mut tab);
+    assert_eq!(notice(&tab), "Renamed to z login");
+    assert_eq!(
+        (current(&tab), &*tab.current().unwrap().title),
+        ("l", "z login")
+    );
+
+    vault.0.lock().unwrap().items[1]
+        .tags
+        .push("personal".into());
+    press(&mut tab, KeyCode::Char('a'));
+    settle(&mut tab);
+    let shown = screen(&mut tab, 100, 30);
+    assert!(
+        shown.contains("line one line two") && shown.contains("project/web, x"),
+        "{shown}"
+    );
+    press(&mut tab, KeyCode::Tab);
+    control(&mut tab, 'u');
+    type_text(&mut tab, "y, meta/host/x");
+    press(&mut tab, KeyCode::Enter);
+    settle(&mut tab);
+    assert!(notice(&tab).contains("reserved"), "{}", notice(&tab));
+    control(&mut tab, 'u');
+    press(&mut tab, KeyCode::Enter);
+    settle(&mut tab);
+    assert!(
+        notice(&tab).contains("at least one tag"),
+        "{}",
+        notice(&tab)
+    );
+    type_text(&mut tab, "y");
+    press(&mut tab, KeyCode::Enter);
+    settle(&mut tab);
+    {
+        let state = vault.0.lock().unwrap();
+        assert_eq!(state.items[1].tags, ["personal", "store/y"]);
+        // It was not edited, so its line break was not flattened.
+        assert_eq!(state.description, "line one\nline two");
+    }
+    press(&mut tab, KeyCode::Char('a'));
+    settle(&mut tab);
+    type_text(&mut tab, "!");
+    calls(&vault);
+    control(&mut tab, 's');
+    settle(&mut tab);
+    assert_eq!(calls(&vault), ["get", "metadata", "list"]);
+    assert_eq!(vault.0.lock().unwrap().description, "line one line two!");
+    // Saving without changes does not touch the vault.
+    press(&mut tab, KeyCode::Char('a'));
+    settle(&mut tab);
+    calls(&vault);
+    control(&mut tab, 's');
+    settle(&mut tab);
+    assert_eq!(calls(&vault), ["get", "list"]);
+}
+
+#[test]
+fn deletes_after_confirmation_and_stays_nearby() {
+    let (vault, mut tab) = loaded();
+    press(&mut tab, KeyCode::End);
+    press(&mut tab, KeyCode::Char('d'));
+    let shown = screen(&mut tab, 100, 30);
+    assert!(shown.contains("Deleted items are gone."), "{shown}");
+    press(&mut tab, KeyCode::Enter);
+    assert!(tab.has_modal() && tab.running.is_none());
+    press(&mut tab, KeyCode::Char('n'));
+    assert!(!tab.has_modal());
+    press(&mut tab, KeyCode::Delete);
+    press(&mut tab, KeyCode::Char('y'));
+    settle(&mut tab);
+    assert_eq!(notice(&tab), "Deleted note");
+    assert_eq!((tab.items.len(), current(&tab)), (2, "l"));
+    // A failed refresh must not look like a failed deletion.
+    vault.0.lock().unwrap().fail = Some("offline");
+    vault.0.lock().unwrap().fail_on = "list";
+    press(&mut tab, KeyCode::Char('d'));
+    press(&mut tab, KeyCode::Char('y'));
+    settle(&mut tab);
+    assert!(!tab.has_modal());
+    assert!(notice(&tab).starts_with("Deleted login · The list is out of date"));
+}
+
+#[test]
+fn leaving_during_a_change_asks_first() {
+    let (vault, mut tab) = loaded();
+    vault.0.lock().unwrap().block = true;
+    press(&mut tab, KeyCode::Char('d'));
+    press(&mut tab, KeyCode::Char('y'));
+    assert_eq!(tab.quit_state(), QuitState::Confirm);
+    tab.confirm_quit();
+    assert!(screen(&mut tab, 100, 30).contains("Stop and quit?"));
+    press(&mut tab, KeyCode::Char('n'));
+    assert!(tab.running.is_some() && !tab.take_quit_request());
+    tab.confirm_quit();
+    press(&mut tab, KeyCode::Char('y'));
+    assert_eq!(tab.quit_state(), QuitState::Finishing);
+    settle(&mut tab);
+    assert!(tab.take_quit_request());
+
+    // Canceling without leaving shows what the vault holds now.
+    let (vault, mut tab) = loaded();
+    vault.0.lock().unwrap().block = true;
+    press(&mut tab, KeyCode::Char('d'));
+    press(&mut tab, KeyCode::Char('y'));
+    while vault.0.lock().unwrap().calls.len() < 2 {
+        std::thread::yield_now();
+    }
+    vault.0.lock().unwrap().block = false;
+    press(&mut tab, KeyCode::Esc);
+    settle(&mut tab);
+    assert!(notice(&tab).starts_with("Canceled"), "{}", notice(&tab));
+    assert_eq!(calls(&vault).last().unwrap(), "list");
 }

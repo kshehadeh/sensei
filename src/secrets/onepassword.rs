@@ -20,6 +20,7 @@ const INSTALL_URL: &str = "https://developer.1password.com/docs/cli/get-started/
 pub const DEFINITION: Definition = Definition {
     name: "1password",
     display_name: "1Password",
+    deletion: "1Password keeps deleted items in Recently Deleted for 30 days.",
     setup: |ui, preset, control| setup(&Op::new(control), ui, preset),
     open: |settings, control| Ok(Box::new(OnePassword::new(Op::new(control), settings)?)),
     describe: |settings| {

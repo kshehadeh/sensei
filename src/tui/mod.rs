@@ -1,4 +1,5 @@
 mod capture;
+mod editor;
 mod feature;
 pub(crate) mod prompt;
 mod recording;

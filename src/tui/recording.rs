@@ -1,5 +1,6 @@
 use super::{
     capture::{Message, Session},
+    editor::TextField,
     feature::{Feature, QuitState},
     theme::theme,
     widgets::{
@@ -68,28 +69,28 @@ enum Modal {
     Source {
         index: usize,
         mic: Mic,
-        name: String,
+        name: TextField,
         name_focus: bool,
         live_transcription: bool,
     },
     Rename {
         id: i64,
-        value: String,
+        value: TextField,
     },
     Delete {
         id: i64,
         path: PathBuf,
         name: String,
     },
-    Import(String),
+    Import(TextField),
     Transcript {
         segments: Vec<Segment>,
         scroll: u16,
     },
     Edit {
         id: i64,
-        key: String,
-        value: String,
+        key: TextField,
+        value: TextField,
         value_focus: bool,
     },
     Quit,
@@ -212,7 +213,7 @@ impl RecordingTab {
         self.modal = Some(Modal::Source {
             index,
             mic,
-            name: String::new(),
+            name: TextField::default(),
             name_focus: false,
             live_transcription: false,
         });
@@ -465,8 +466,8 @@ impl RecordingTab {
         if let Some(recording) = self.current() {
             self.modal = Some(Modal::Edit {
                 id: recording.id,
-                key: String::new(),
-                value: String::new(),
+                key: TextField::default(),
+                value: TextField::default(),
                 value_focus: false,
             });
         }
@@ -543,7 +544,7 @@ impl RecordingTab {
                         }
                     }
                 } else {
-                    widgets::edit_text(&mut value, key);
+                    value.key(key);
                 }
                 self.modal = Some(Modal::Rename { id, value });
             }
@@ -583,7 +584,7 @@ impl RecordingTab {
                     return Ok(());
                 }
                 if name_focus && key.code != KeyCode::Enter {
-                    widgets::edit_text(&mut name, key);
+                    name.key(key);
                     self.modal = Some(Modal::Source {
                         index,
                         mic,
@@ -623,7 +624,7 @@ impl RecordingTab {
                             "No microphone detected. Connect one or set a default input in System Settings > Sound, or choose System audio",
                         );
                     } else {
-                        self.start(source, name, live_transcription);
+                        self.start(source, name.to_string(), live_transcription);
                         return Ok(());
                     }
                 }
@@ -653,7 +654,7 @@ impl RecordingTab {
                         }
                     }
                 } else {
-                    widgets::edit_text(&mut value, key);
+                    value.key(key);
                     self.modal = Some(Modal::Import(value));
                 }
             }
@@ -680,9 +681,9 @@ impl RecordingTab {
                 } else if matches!(key.code, KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter) {
                     value_focus = !value_focus;
                 } else if value_focus {
-                    widgets::edit_text(&mut value, key);
+                    value.key(key);
                 } else {
-                    widgets::edit_text(&mut name, key);
+                    name.key(key);
                 }
                 self.modal = Some(Modal::Edit {
                     id,
@@ -1078,13 +1079,13 @@ impl Feature for RecordingTab {
                     Err(error) => self.notify(Tone::Error, format!("{error:#}")),
                 }
             }
-            KeyCode::Char('i') => self.modal = Some(Modal::Import(String::new())),
+            KeyCode::Char('i') => self.modal = Some(Modal::Import(TextField::default())),
             KeyCode::Char('a') if self.current().is_some() => self.new_metadata(),
             KeyCode::Char('e') => {
                 if let Some(recording) = self.current() {
                     self.modal = Some(Modal::Rename {
                         id: recording.id,
-                        value: recording.name.clone().unwrap_or_default(),
+                        value: recording.name.clone().unwrap_or_default().into(),
                     });
                 }
             }
@@ -1144,7 +1145,7 @@ impl Feature for RecordingTab {
             }
             _ => return,
         };
-        widgets::paste_line(field, text);
+        field.paste_line(text);
     }
 
     fn has_modal(&self) -> bool {
@@ -2303,13 +2304,13 @@ mod tests {
                 Modal::Source {
                     index: 1,
                     mic: Mic::Missing,
-                    name: "项目".repeat(80),
+                    name: "项目".repeat(80).into(),
                     name_focus: true,
                     live_transcription: false,
                 },
                 Modal::Rename {
                     id: 0,
-                    value: "é".repeat(100),
+                    value: "é".repeat(100).into(),
                 },
                 Modal::Delete {
                     id: 0,
@@ -2318,11 +2319,11 @@ mod tests {
                 },
                 Modal::Help,
                 Modal::Quit,
-                Modal::Import("~/".repeat(60)),
+                Modal::Import("~/".repeat(60).into()),
                 Modal::Edit {
                     id: 0,
-                    key: "项目".repeat(80),
-                    value: "é".repeat(100),
+                    key: "项目".repeat(80).into(),
+                    value: "é".repeat(100).into(),
                     value_focus: true,
                 },
             ] {

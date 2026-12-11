@@ -1,9 +1,9 @@
 //! Stores files, folders, and text in a vault.
 
 use super::{
-    archive,
+    archive, edit,
     process::{Cancelled, Control, Input},
-    provider::{Document, Item, Kind, Note, Provider},
+    provider::{Created, Document, Item, Kind, Note, Provider},
     restore, safe_file_name, tags,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -19,6 +19,16 @@ pub enum Source {
     Text(Zeroizing<String>),
 }
 
+/// Which item receives the content.
+pub enum Target {
+    /// The item of that name, if it may be replaced, or else a new one.
+    Named,
+    /// A new item; no other may have the name.
+    New,
+    /// The item with this ID, which must still have the name.
+    Replace(String),
+}
+
 pub struct Keep {
     pub name: String,
     pub source: Source,
@@ -26,9 +36,11 @@ pub struct Keep {
     pub tags: Vec<String>,
     /// Changed only when given.
     pub description: Option<String>,
+    pub target: Target,
 }
 
 pub struct Kept {
+    pub id: Option<String>,
     pub name: String,
     pub kind: &'static str,
     pub size: u64,
@@ -49,18 +61,18 @@ struct Payload {
 /// Create an item, or replace the content of the item of that name if it was
 /// created by this function or the `store` tool.
 pub fn keep(vault: &dyn Provider, request: Keep, control: &Control) -> Result<Kept> {
-    let name = request.name.trim();
-    ensure!(!name.is_empty(), "An item name is required");
-    ensure!(
-        !name.chars().any(char::is_control),
-        "An item name cannot contain line breaks or control characters"
-    );
+    let name = edit::valid_name(&request.name)?;
     let labels = tags::normalize_labels(&request.tags)?;
     let description = request.description.as_deref();
+    let find = |kind: &str| match &request.target {
+        Target::Named => find_existing(vault, name, kind),
+        Target::New => ensure_unused(vault, name).map(|()| None),
+        Target::Replace(id) => find_replaceable(vault, id, name, kind).map(Some),
+    };
     let result = match request.source {
         Source::Path(path) => {
             let payload = prepare(&path, control)?;
-            let existing = find_existing(vault, name, payload.kind)?;
+            let existing = find(payload.kind)?;
             let meta = meta_tags(payload.kind, Some(&payload.folder));
             let (kind, size) = (payload.kind, payload.size);
             let tags = merged(existing.as_ref(), &labels, &meta);
@@ -75,7 +87,7 @@ pub fn keep(vault: &dyn Provider, request: Keep, control: &Control) -> Result<Ke
         }
         Source::Text(text) => {
             ensure!(!text.is_empty(), "No text was provided");
-            let existing = find_existing(vault, name, tags::TYPE_TEXT)?;
+            let existing = find(tags::TYPE_TEXT)?;
             let tags = merged(
                 existing.as_ref(),
                 &labels,
@@ -103,15 +115,16 @@ pub fn keep(vault: &dyn Provider, request: Keep, control: &Control) -> Result<Ke
                     text: &text,
                 };
                 match &existing {
-                    Some(item) => vault.update_note(&item.id, note).map(|()| None),
-                    None => vault.create_note(note).map(|created| created.incomplete),
+                    Some(item) => vault
+                        .update_note(&item.id, note)
+                        .map(|()| Saved::update(item)),
+                    None => vault.create_note(note).map(Saved::create),
                 }
-                .map(|incomplete| (existing.is_none(), incomplete))
             };
             saved.map(|saved| (tags::TYPE_TEXT, size, saved))
         }
     };
-    let (kind, size, (created, incomplete)) = result.map_err(|error| {
+    let (kind, size, saved) = result.map_err(|error| {
         if error.is::<Cancelled>() {
             error.context("Canceled while saving; check whether the item was already saved")
         } else {
@@ -119,27 +132,86 @@ pub fn keep(vault: &dyn Provider, request: Keep, control: &Control) -> Result<Ke
         }
     })?;
     Ok(Kept {
+        id: saved.id,
         name: name.into(),
         kind,
         size,
-        created,
-        incomplete,
+        created: saved.created,
+        incomplete: saved.incomplete,
     })
 }
 
-/// Returns whether an item was created, and why it is incomplete if it is.
+struct Saved {
+    id: Option<String>,
+    created: bool,
+    incomplete: Option<String>,
+}
+
+impl Saved {
+    fn create(created: Created) -> Self {
+        Self {
+            id: created.id,
+            created: true,
+            incomplete: created.incomplete,
+        }
+    }
+    fn update(item: &Item) -> Self {
+        Self {
+            id: Some(item.id.clone()),
+            created: false,
+            incomplete: None,
+        }
+    }
+}
+
 fn save_document(
     vault: &dyn Provider,
     existing: Option<&Item>,
     document: Document,
-) -> Result<(bool, Option<String>)> {
+) -> Result<Saved> {
     Ok(match existing {
         Some(item) => {
             vault.update_document(&item.id, document)?;
-            (false, None)
+            Saved::update(item)
         }
-        None => (true, vault.create_document(document)?.incomplete),
+        None => Saved::create(vault.create_document(document)?),
     })
+}
+
+/// What kind of content may replace the item's, if any may.
+pub fn replaceable_kind(item: &Item) -> Option<&'static str> {
+    if !item.tags.iter().any(|tag| tag == tags::MANAGED) {
+        return None;
+    }
+    match item.kind {
+        Kind::Fields => None,
+        Kind::Note => Some(tags::TYPE_TEXT),
+        Kind::Document => match tags::type_of(&item.tags) {
+            Some(tags::TYPE_TEXT) => Some(tags::TYPE_TEXT),
+            Some(tags::TYPE_FOLDER) => Some(tags::TYPE_FOLDER),
+            Some(tags::TYPE_FILE) | None => Some(tags::TYPE_FILE),
+            Some(_) => None,
+        },
+    }
+}
+
+fn ensure_unused(vault: &dyn Provider, name: &str) -> Result<()> {
+    let items = vault.list_items()?;
+    ensure!(
+        items.iter().all(|item| item.title != name),
+        "{name:?} already exists in the vault; choose a different name"
+    );
+    Ok(())
+}
+
+/// Check again that the chosen item is the one the user saw.
+fn find_replaceable(vault: &dyn Provider, id: &str, name: &str, kind: &str) -> Result<Item> {
+    let item = vault.get_item(id)?.item;
+    ensure!(
+        item.id == id && item.title == name && replaceable_kind(&item) == Some(kind),
+        "The item changed or is no longer a replaceable {kind}; refresh and try again"
+    );
+    Ok(item)
 }
 
 /// The item that may be replaced, or an error if saving under this name would
