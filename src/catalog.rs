@@ -29,13 +29,19 @@ pub struct Recording {
 
 impl Catalog {
     pub fn open_default() -> Result<Self> {
-        if let Some(path) = std::env::var_os("SENSEI_CATALOG").filter(|path| !path.is_empty()) {
-            return Self::open_with_test_key(Path::new(&path));
+        let path = Self::default_path()?;
+        // Integration tests run a debug binary against a temporary catalog and
+        // must not read or write the login keychain. A release binary always
+        // uses the stored key, so a known key never protects real data.
+        if cfg!(debug_assertions)
+            && std::env::var_os("SENSEI_CATALOG").is_some_and(|p| !p.is_empty())
+        {
+            return Self::open_with_test_key(&path);
         }
-        Self::open(&Self::default_path()?)
+        Self::open(&path)
     }
 
-    /// The catalog file, unless `SENSEI_CATALOG` points tests at another one.
+    /// The catalog file, unless `SENSEI_CATALOG` points at another one.
     pub fn default_path() -> Result<PathBuf> {
         if let Some(path) = std::env::var_os("SENSEI_CATALOG").filter(|path| !path.is_empty()) {
             return Ok(PathBuf::from(path));
@@ -43,8 +49,8 @@ impl Catalog {
         Ok(crate::paths::sensei_dir()?.join("sensei.db"))
     }
 
-    /// Open `path` with the fixed test key. `SENSEI_CATALOG` uses this so a
-    /// test never reads or writes the login keychain.
+    /// Open `path` with the fixed test key. Debug builds use this for
+    /// `SENSEI_CATALOG` so a test never reads or writes the login keychain.
     pub fn open_with_test_key(path: &Path) -> Result<Self> {
         encryption::open(
             path,

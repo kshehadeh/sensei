@@ -26,6 +26,16 @@ struct Library {
     clock: u64,
     /// The next page read reports a newer edit time than the list does.
     conflict: bool,
+    /// The next markdown read reports that the page was cut off.
+    truncated: bool,
+    /// The next markdown read reports blocks that cannot be rewritten.
+    unknown: bool,
+    /// The next markdown write is rejected and changes nothing.
+    reject_markdown: bool,
+    /// When set, search returns a page the integration can use.
+    shared: bool,
+    /// How many databases setup has created.
+    databases: u64,
 }
 
 struct World {
@@ -56,6 +66,11 @@ impl World {
             next: 1,
             clock: 1,
             conflict: false,
+            truncated: false,
+            unknown: false,
+            reject_markdown: false,
+            shared: false,
+            databases: 0,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -75,6 +90,15 @@ impl World {
     }
 
     fn run(&self, args: &[&str], input: Option<&str>) -> Output {
+        self.run_with(args, input, |_| {})
+    }
+
+    fn run_with(
+        &self,
+        args: &[&str],
+        input: Option<&str>,
+        adjust: impl FnOnce(&mut Command),
+    ) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_sensei"));
         command
             .arg("notes")
@@ -92,6 +116,7 @@ impl World {
         if input.is_some() {
             command.env("SENSEI_INTERACTIVE", "1");
         }
+        adjust(&mut command);
         std::fs::create_dir_all(self.path("home")).unwrap();
         let mut child = command.spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
@@ -105,6 +130,13 @@ impl World {
         }
     }
 
+    fn connection_settings(&self, id: &str) -> std::collections::BTreeMap<String, String> {
+        let catalog =
+            sensei::catalog::Catalog::open_with_test_key(&self.path("sensei.db")).unwrap();
+        let mut stored = catalog.read_connections("notes").unwrap();
+        stored.connections.remove(id).unwrap().settings
+    }
+
     fn expect(&self, args: &[&str], input: Option<&str>) -> Output {
         let output = self.run(args, input);
         assert!(
@@ -113,6 +145,35 @@ impl World {
             output.stdout, output.stderr
         );
         output
+    }
+
+    fn share(&self) {
+        let mut stream =
+            std::net::TcpStream::connect(self.url.trim_start_matches("http://")).unwrap();
+        stream
+            .write_all(
+                b"POST /test/share HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        assert!(text.contains("200"), "{text}");
+    }
+
+    fn databases(&self) -> u64 {
+        let mut stream =
+            std::net::TcpStream::connect(self.url.trim_start_matches("http://")).unwrap();
+        stream
+            .write_all(
+                b"GET /test/databases HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+        serde_json::from_str::<Value>(body).unwrap()["count"]
+            .as_u64()
+            .unwrap()
     }
 
     fn page(&self, id: &str) -> Value {
@@ -186,6 +247,25 @@ fn respond(
         library.lock().unwrap().conflict = true;
         return (200, json!({"ok": true}));
     }
+    if path == "/test/truncate" {
+        library.lock().unwrap().truncated = true;
+        return (200, json!({"ok": true}));
+    }
+    if path == "/test/unknown" {
+        library.lock().unwrap().unknown = true;
+        return (200, json!({"ok": true}));
+    }
+    if path == "/test/share" {
+        library.lock().unwrap().shared = true;
+        return (200, json!({"ok": true}));
+    }
+    if path == "/test/databases" {
+        return (200, json!({"count": library.lock().unwrap().databases}));
+    }
+    if path == "/test/reject-markdown" {
+        library.lock().unwrap().reject_markdown = true;
+        return (200, json!({"ok": true}));
+    }
     if let Some(id) = path.strip_prefix("/test/pages/") {
         let library = library.lock().unwrap();
         let Some(page) = library.pages.get(id) else {
@@ -201,11 +281,23 @@ fn respond(
     }
     let json: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let mut library = library.lock().unwrap();
+    if method == "POST" && path == "/v1/search" {
+        let results = if library.shared {
+            json!([{
+                "id": "parent-page",
+                "properties": {"title": {"title": [{"plain_text": "Notes"}]}}
+            }])
+        } else {
+            json!([])
+        };
+        return (200, json!({"results": results, "has_more": false}));
+    }
     if method == "POST" && path == "/v1/databases" {
         let parent = json["parent"]["page_id"].as_str().unwrap_or("");
         if parent != "parent-page" {
             return (400, json!({"message": "unknown parent"}));
         }
+        library.databases += 1;
         return (
             200,
             json!({"id": "db-sensei", "data_sources": [{"id": "ds-sensei"}]}),
@@ -251,9 +343,24 @@ fn respond(
             return (404, json!({"message": "No note with that id"}));
         };
         if action == "markdown" && method == "GET" {
-            return (200, json!({"markdown": page.markdown}));
+            let unknown = if library.unknown {
+                json!(["block-1"])
+            } else {
+                json!([])
+            };
+            return (
+                200,
+                json!({
+                    "markdown": page.markdown,
+                    "truncated": library.truncated,
+                    "unknown_block_ids": unknown
+                }),
+            );
         }
         if action == "markdown" && method == "PATCH" {
+            if library.reject_markdown {
+                return (400, json!({"message": "markdown rejected"}));
+            }
             let markdown = json["replace_content"]["new_str"]
                 .as_str()
                 .unwrap_or("")
@@ -327,6 +434,59 @@ fn stamp(library: &mut Library) -> String {
 }
 
 #[test]
+fn a_token_is_saved_before_a_page_is_shared() {
+    let world = World::new();
+    let setup = world.expect(&["setup", "--as", "notion"], None);
+    assert!(
+        setup.stderr.contains("The token is saved"),
+        "{}",
+        setup.stderr
+    );
+    assert!(
+        setup.stdout.contains("token saved, no page yet"),
+        "{}",
+        setup.stdout
+    );
+    let settings = world.connection_settings("notion");
+    assert!(
+        !settings.contains_key("token"),
+        "an environment token must not be written"
+    );
+    assert_eq!(
+        settings.get("connection_id").map(String::as_str),
+        Some("notion")
+    );
+
+    let status = world.run(&["status"], None);
+    assert!(!status.ok);
+    assert!(
+        status.stdout.contains("token is saved"),
+        "{}",
+        status.stdout
+    );
+
+    world.share();
+    let again = world.expect(&["setup"], None);
+    assert!(
+        again.stderr.contains("Created a database"),
+        "{}",
+        again.stderr
+    );
+    assert!(
+        again.stdout.contains("Updated connection"),
+        "{}",
+        again.stdout
+    );
+    let settings = world.connection_settings("notion");
+    assert!(
+        !settings.contains_key("token"),
+        "an environment token must not be written"
+    );
+    assert!(settings.contains_key("database_id"));
+    world.expect(&["status"], None);
+}
+
+#[test]
 fn setup_lists_only_the_sensei_database_and_round_trips_markdown() {
     let world = World::new();
     let setup = world.expect(
@@ -368,10 +528,11 @@ fn setup_lists_only_the_sensei_database_and_round_trips_markdown() {
     );
 
     world.arm_conflict();
-    let conflict = world.run(&["edit", "--id", "n1"], Some("nope\n"));
+    let conflict = world.run(&["edit", "--id", "n1", "--title", "Nope"], Some("nope\n"));
     assert!(!conflict.ok, "{}", conflict.stdout);
     assert!(conflict.stderr.contains("changed"), "{}", conflict.stderr);
     assert_eq!(world.page("n1")["markdown"], "replaced\n");
+    assert_eq!(world.page("n1")["title"], "Week review");
 
     let kept = world.run(&["delete", "--id", "n1"], Some("no\n"));
     assert!(
@@ -410,6 +571,51 @@ fn json_list_omits_note_text_and_status_does_not_write() {
 }
 
 #[test]
+fn a_rejected_body_does_not_rename_the_note() {
+    let world = World::new();
+    world.expect(&["setup", "--parent", "parent-page"], None);
+    world.expect(&["create", "--name", "Week review"], Some("kept\n"));
+    world.arm_reject_markdown();
+    let edit = world.run(
+        &["edit", "--id", "n1", "--title", "Renamed"],
+        Some("replaced\n"),
+    );
+    assert!(!edit.ok, "{}", edit.stdout);
+    assert!(edit.stderr.contains("Cannot save"), "{}", edit.stderr);
+    assert_eq!(world.page("n1")["title"], "Week review");
+    assert_eq!(world.page("n1")["markdown"], "kept\n");
+}
+
+#[test]
+fn an_incomplete_note_is_not_shown_or_replaced() {
+    let world = World::new();
+    world.expect(&["setup", "--parent", "parent-page"], None);
+    world.expect(&["create", "--name", "Large"], Some("full\n"));
+    world.arm_truncated();
+    let shown = world.run(&["show", "Large"], None);
+    assert!(!shown.ok, "{}", shown.stdout);
+    assert!(shown.stdout.is_empty(), "{}", shown.stdout);
+    assert!(shown.stderr.contains("too large"), "{}", shown.stderr);
+    let edit = world.run(&["edit", "Large"], Some("partial\n"));
+    assert!(!edit.ok, "{}", edit.stdout);
+    assert_eq!(world.page("n1")["markdown"], "full\n");
+    assert_eq!(world.page("n1")["title"], "Large");
+}
+
+#[test]
+fn a_note_with_content_that_cannot_be_rewritten_can_be_read() {
+    let world = World::new();
+    world.expect(&["setup", "--parent", "parent-page"], None);
+    world.expect(&["create", "--name", "Mixed"], Some("visible\n"));
+    world.arm_unknown();
+    assert_eq!(world.expect(&["show", "Mixed"], None).stdout, "visible\n");
+    let edit = world.run(&["edit", "Mixed"], Some("rewritten\n"));
+    assert!(!edit.ok, "{}", edit.stdout);
+    assert!(edit.stderr.contains("cannot rewrite"), "{}", edit.stderr);
+    assert_eq!(world.page("n1")["markdown"], "visible\n");
+}
+
+#[test]
 fn an_existing_notes_file_is_imported_once() {
     let world = World::new();
     std::fs::write(
@@ -433,11 +639,104 @@ fn an_existing_notes_file_is_imported_once() {
 
 impl World {
     fn arm_conflict(&self) {
+        self.signal("/test/conflict");
+    }
+
+    fn arm_truncated(&self) {
+        self.signal("/test/truncate");
+    }
+
+    fn arm_unknown(&self) {
+        self.signal("/test/unknown");
+    }
+
+    fn arm_reject_markdown(&self) {
+        self.signal("/test/reject-markdown");
+    }
+
+    fn signal(&self, path: &str) {
         let mut stream =
             std::net::TcpStream::connect(self.url.trim_start_matches("http://")).unwrap();
-        let request = "POST /test/conflict HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
         stream.write_all(request.as_bytes()).unwrap();
         let mut text = String::new();
         stream.read_to_string(&mut text).unwrap();
     }
+}
+
+#[test]
+fn an_invalid_connection_id_creates_nothing_in_notion() {
+    let world = World::new();
+    let setup = world.run(&["setup", "--parent", "parent-page", "--as", "Work"], None);
+    assert!(!setup.ok);
+    assert!(
+        setup.stderr.contains("Invalid connection id"),
+        "{}",
+        setup.stderr
+    );
+    assert_eq!(world.databases(), 0);
+}
+
+#[test]
+fn setup_replaces_the_token_of_a_finished_connection_and_keeps_its_database() {
+    let world = World::new();
+    world.expect(
+        &["setup", "--parent", "parent-page", "--as", "notion"],
+        None,
+    );
+    assert_eq!(world.databases(), 1);
+    let without_env_token = |command: &mut Command| {
+        command.env_remove("SENSEI_NOTION_TOKEN");
+    };
+
+    let rejected = world.run_with(
+        &["setup", "--as", "notion"],
+        Some("wrong-token\n"),
+        without_env_token,
+    );
+    assert!(!rejected.ok);
+    assert!(
+        rejected.stderr.contains("cannot reach"),
+        "{}",
+        rejected.stderr
+    );
+    assert!(!world.connection_settings("notion").contains_key("token"));
+
+    let replaced = world.run_with(
+        &["setup", "--as", "notion"],
+        Some("test-token\n"),
+        without_env_token,
+    );
+    assert!(replaced.ok, "{}\n{}", replaced.stdout, replaced.stderr);
+    assert!(
+        replaced.stdout.contains("Updated connection"),
+        "{}",
+        replaced.stdout
+    );
+    assert_eq!(world.databases(), 1);
+    let settings = world.connection_settings("notion");
+    assert_eq!(
+        settings.get("token").map(String::as_str),
+        Some("test-token")
+    );
+    assert_eq!(
+        settings.get("data_source_id").map(String::as_str),
+        Some("ds-sensei")
+    );
+    let status = world.run_with(&["status"], None, without_env_token);
+    assert!(status.ok, "{}\n{}", status.stdout, status.stderr);
+
+    let parent = world.run(
+        &["setup", "--parent", "parent-page", "--as", "notion"],
+        None,
+    );
+    assert!(!parent.ok);
+    assert!(
+        parent.stderr.contains("already has its database"),
+        "{}",
+        parent.stderr
+    );
+    assert_eq!(world.databases(), 1);
 }

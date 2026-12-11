@@ -1,6 +1,8 @@
-//! Identifier-only settings stored in the catalog.
+//! Connection settings stored in the encrypted catalog.
 //!
-//! New Sensei settings go in these tables. A secret stays in the OS keychain.
+//! New Sensei settings go in these tables. A Notion integration token is stored
+//! with its connection because the catalog is encrypted. The catalog key stays
+//! in the OS keychain, and so do credentials for other connections.
 //! `config.toml` remains the hand-edited recordings and agent file.
 
 use super::Catalog;
@@ -14,11 +16,36 @@ use std::{
 
 const MIGRATED: &str = "migrated";
 
-/// One saved connection. `settings` are identifiers, never secrets or note text.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One saved connection. A Notion connection includes its integration token.
+/// Settings never include note text.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct StoredConnection {
     pub provider: String,
     pub settings: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for StoredConnection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let settings: BTreeMap<&str, &str> = self
+            .settings
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.as_str(),
+                    if key == "token" {
+                        "••••"
+                    } else {
+                        value.as_str()
+                    },
+                )
+            })
+            .collect();
+        formatter
+            .debug_struct("StoredConnection")
+            .field("provider", &self.provider)
+            .field("settings", &settings)
+            .finish()
+    }
 }
 
 /// Every connection of one kind, such as `notes` or `secrets`.
@@ -44,8 +71,8 @@ impl Catalog {
             .context("Cannot read saved settings")
     }
 
-    /// Replace this kind's connections and the given preferences.
-    /// The import marker is left in place.
+    /// Replace this kind's connections and preferences. A preference missing
+    /// from `preferences` is removed. The import marker is left in place.
     pub fn write_settings(
         &mut self,
         kind: &str,
@@ -56,6 +83,13 @@ impl Catalog {
             .0
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         write_connections(&transaction, kind, connections)?;
+        // A preference left out has gone back to its default, so drop its old value.
+        transaction
+            .execute(
+                "DELETE FROM config_preferences WHERE kind = ?1 AND key != ?2",
+                params![kind, MIGRATED],
+            )
+            .context("Cannot replace saved settings")?;
         for (key, value) in preferences {
             if key == MIGRATED {
                 bail!("The import marker is not a setting");

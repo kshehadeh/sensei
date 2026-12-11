@@ -1,4 +1,4 @@
-//! The boundary between Sensei and a note-taking app such as Notes.
+//! The boundary between Sensei and a note-taking app.
 //!
 //! Sensei stores no note text. A provider lists the notes it is managing and
 //! reads or writes them in its own app.
@@ -6,11 +6,12 @@
 use crate::{console::Console, process::Control};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
-/// Identifiers that locate the notes. They never include note text.
-pub type Settings = BTreeMap<String, String>;
+/// A notes connection's settings locate the notes and hold the Notion token.
+/// They never include note text. The token is stored there because the
+/// catalog is encrypted.
+pub use crate::secrets::provider::{Check, Settings};
 
 /// A note, without its text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,8 +20,6 @@ pub struct Summary {
     pub title: String,
     pub created: Option<DateTime<Utc>>,
     pub updated: Option<DateTime<Utc>>,
-    /// The note-taking app is holding the text until the user unlocks it.
-    pub locked: bool,
 }
 
 /// A note and its markdown.
@@ -28,35 +27,6 @@ pub struct Summary {
 pub struct Note {
     pub summary: Summary,
     pub markdown: String,
-}
-
-/// One line of a status report.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Check {
-    pub name: &'static str,
-    pub ok: bool,
-    pub detail: String,
-    pub fix: Option<String>,
-}
-
-impl Check {
-    pub fn ok(name: &'static str, detail: impl Into<String>) -> Self {
-        Self {
-            name,
-            ok: true,
-            detail: detail.into(),
-            fix: None,
-        }
-    }
-
-    pub fn failed(name: &'static str, detail: impl Into<String>, fix: Option<String>) -> Self {
-        Self {
-            name,
-            ok: false,
-            detail: detail.into(),
-            fix,
-        }
-    }
 }
 
 /// A connection to one collection of notes. Calls block and may wait for the
@@ -101,17 +71,34 @@ impl SetupUi for Console {
         Console::info(self, text);
     }
     fn secret(&mut self, prompt: &str) -> Result<Zeroizing<String>> {
-        Console::read_text(self, prompt)
+        Console::read_token(self, prompt)
     }
 }
 
 /// Setup answers already given on the command line.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Preset {
     /// Notion page that will hold the Sensei database.
     pub parent: Option<String>,
     /// Connection id the token is stored under.
     pub connection_id: String,
+    /// Token already saved for this connection. Omitted from debug output.
+    pub token: Option<Zeroizing<String>>,
+    /// Settings of a finished connection, without its token. When present,
+    /// setup replaces only the token and keeps the notes where they are.
+    pub existing: Option<Settings>,
+}
+
+impl std::fmt::Debug for Preset {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Preset")
+            .field("parent", &self.parent)
+            .field("connection_id", &self.connection_id)
+            .field("token", &self.token.as_ref().map(|_| "••••"))
+            .field("existing", &self.existing)
+            .finish()
+    }
 }
 
 /// A supported note-taking app.
@@ -125,7 +112,7 @@ pub struct Definition {
     pub open: fn(&Settings, Control) -> Result<Box<dyn Provider>>,
     /// Describe where the notes are, such as `Notion database "Sensei"`.
     pub describe: fn(&Settings) -> String,
-    /// Forget a secret stored for this connection. The notes are not changed.
+    /// Remove a credential an older version stored outside the catalog.
     pub forget: fn(&str),
 }
 

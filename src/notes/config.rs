@@ -1,5 +1,6 @@
-//! The note connections this computer uses. They live in the Sensei catalog
-//! as identifiers only. The notes themselves stay in the note-taking app.
+//! The note connections this computer uses. They live in the encrypted catalog.
+//! A Notion connection's settings include its integration token. The notes
+//! themselves stay in Notion.
 //!
 //! An existing `notes.json` is imported the first time Sensei opens it, then
 //! renamed to `notes.json.imported` and never read again.
@@ -7,11 +8,7 @@
 use super::provider::Settings;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::PathBuf};
 
 const VERSION: u32 = 1;
 fn parse_legacy(
@@ -36,11 +33,45 @@ fn parse_bytes(data: &[u8], label: &str) -> Result<Config> {
 
 const NOT_CONFIGURED: &str = "Notes are not set up. Run `sensei notes setup`";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Lowercase letters, digits, and dashes, starting with a letter or digit.
+pub fn validate_id(id: &str) -> Result<()> {
+    let valid = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    ensure!(
+        id.bytes().next().is_some_and(valid) && id.bytes().all(|byte| valid(byte) || byte == b'-'),
+        "Invalid connection id {id:?}: use lowercase letters, digits, and dashes, starting with a letter or digit"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connection {
     pub provider: String,
     #[serde(default)]
     pub settings: Settings,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let settings: BTreeMap<&str, &str> = self
+            .settings
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.as_str(),
+                    if key == "token" {
+                        "••••"
+                    } else {
+                        value.as_str()
+                    },
+                )
+            })
+            .collect();
+        formatter
+            .debug_struct("Connection")
+            .field("provider", &self.provider)
+            .field("settings", &settings)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,18 +146,6 @@ impl Config {
         }
     }
 
-    /// Read a JSON configuration. A missing file is empty.
-    pub fn load(path: &Path) -> Result<Self> {
-        let data = match fs::read(path) {
-            Ok(data) => data,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => {
-                return Err(error).with_context(|| format!("Cannot read {}", path.display()));
-            }
-        };
-        parse_bytes(&data, &path.display().to_string())
-    }
-
     fn ids(&self) -> String {
         self.connections
             .keys()
@@ -164,14 +183,16 @@ impl Config {
             .context(NOT_CONFIGURED)
     }
 
+    /// Replace the settings of a connection that is already saved.
+    pub fn replace(&mut self, id: &str, connection: Connection) -> Result<()> {
+        self.ensure_known(id)?;
+        self.connections.insert(id.into(), connection);
+        Ok(())
+    }
+
     /// Add a connection. The first one becomes the default.
     pub fn add(&mut self, id: &str, connection: Connection) -> Result<()> {
-        let valid = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-        ensure!(
-            id.bytes().next().is_some_and(valid)
-                && id.bytes().all(|byte| valid(byte) || byte == b'-'),
-            "Invalid connection id {id:?}: use lowercase letters, digits, and dashes, starting with a letter or digit"
-        );
+        validate_id(id)?;
         ensure!(
             !self.connections.contains_key(id),
             "Connection {id:?} already exists; choose another id with --as, or remove it with `sensei notes connection remove {id}`"
@@ -234,27 +255,49 @@ mod tests {
     }
 
     #[test]
-    fn missing_empty_and_newer_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = Config::load(&dir.path().join("missing.json")).unwrap();
+    fn debug_hides_the_notion_token() {
+        let connection = Connection {
+            provider: "notion".into(),
+            settings: Settings::from([
+                ("token".into(), "ntn_secret".into()),
+                ("database_id".into(), "db".into()),
+            ]),
+        };
+        let rendered = format!("{connection:?}");
+        assert!(rendered.contains("database_id"), "{rendered}");
+        assert!(rendered.contains("\"db\""), "{rendered}");
+        assert!(rendered.contains("••••"), "{rendered}");
+        assert!(!rendered.contains("ntn_secret"), "{rendered}");
+    }
+
+    #[test]
+    fn empty_bad_and_newer_legacy_files() {
         assert!(
-            missing
+            Config::default()
                 .select(None)
                 .unwrap_err()
                 .to_string()
                 .contains("setup")
         );
-        assert!(Config::load(&dir.path().join("nope")).is_err() || missing.connections.is_empty());
-        let path = dir.path().join("bad.json");
-        fs::write(&path, "not json").unwrap();
-        assert!(Config::load(&path).is_err());
-        fs::write(&path, r#"{"version":2,"connections":{}}"#).unwrap();
+        let (empty, _) = parse_legacy(br#"{"version":1,"connections":{}}"#).unwrap();
+        assert!(empty.connections.is_empty());
+        assert!(parse_legacy(b"not json").is_err());
         assert!(
-            Config::load(&path)
+            parse_legacy(br#"{"version":2,"connections":{}}"#)
                 .unwrap_err()
                 .to_string()
                 .contains("newer")
         );
+    }
+
+    #[test]
+    fn connection_ids_are_checked() {
+        for id in ["work", "notion-2", "9"] {
+            validate_id(id).unwrap();
+        }
+        for id in ["", "Work", "-a", "a b", "a_b"] {
+            assert!(validate_id(id).is_err(), "{id:?}");
+        }
     }
 
     #[test]

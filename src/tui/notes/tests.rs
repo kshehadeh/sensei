@@ -69,9 +69,6 @@ impl Provider for Fake {
             .find(|note| note.id == id)
             .unwrap()
             .clone();
-        if summary.locked {
-            bail!("This note is locked in Notes");
-        }
         let markdown = memory
             .bodies
             .iter()
@@ -89,7 +86,6 @@ impl Provider for Fake {
             title: title.trim().into(),
             created: Some(Utc.timestamp_opt(1_700_000_100, 0).unwrap()),
             updated: Some(Utc.timestamp_opt(1_700_000_100, 0).unwrap()),
-            locked: false,
         };
         memory.notes.push(note.clone());
         memory.bodies.push((id, markdown.into()));
@@ -130,22 +126,21 @@ impl Provider for Fake {
     }
 }
 
-fn note(id: &str, title: &str, updated: i64, locked: bool) -> Summary {
+fn note(id: &str, title: &str, updated: i64) -> Summary {
     Summary {
         id: id.into(),
         title: title.into(),
         created: Some(Utc.timestamp_opt(1_700_000_000, 0).unwrap()),
         updated: Some(Utc.timestamp_opt(updated, 0).unwrap()),
-        locked,
     }
 }
 
 fn tab() -> (Arc<Mutex<Memory>>, NotesTab) {
     let memory = Arc::new(Mutex::new(Memory {
         notes: vec![
-            note("older", "Older note", 1_700_000_010, false),
-            note("newer", "Newer note", 1_700_000_050, false),
-            note("locked", "Locked note", 1_700_000_040, true),
+            note("older", "Older note", 1_700_000_010),
+            note("newer", "Newer note", 1_700_000_050),
+            note("middle", "Middle note", 1_700_000_040),
         ],
         bodies: vec![
             ("older".into(), "older body".into()),
@@ -235,7 +230,7 @@ fn notes_are_read_only_after_the_tab_is_opened() {
     let shown = screen(&mut tab, 100, 28);
     assert!(shown.contains("Newer note"), "{shown}");
     assert!(shown.contains("Older note"), "{shown}");
-    assert!(shown.contains("locked"), "{shown}");
+    assert!(shown.contains("Middle note"), "{shown}");
     assert!(!shown.contains("hello"), "{shown}");
     assert!(!shown.contains("older body"), "{shown}");
     assert!(shown.contains("Sensei"), "{shown}");
@@ -254,16 +249,6 @@ fn reading_shows_markdown_and_forgets_it_when_closed() {
     let shown = screen(&mut tab, 100, 28);
     assert!(!shown.contains("hello"), "{shown}");
     assert!(shown.contains("does not keep a copy"), "{shown}");
-}
-
-#[test]
-fn a_locked_note_is_not_read() {
-    let (memory, mut tab) = loaded();
-    press(&mut tab, KeyCode::Down);
-    press(&mut tab, KeyCode::Enter);
-    assert!(notice(&tab).contains("locked"), "{}", notice(&tab));
-    assert!(tab.modal.is_none());
-    assert_eq!(memory.lock().unwrap().calls, ["list"]);
 }
 
 #[test]
@@ -362,4 +347,78 @@ fn a_narrow_terminal_still_lists_the_notes() {
     let shown = screen(&mut tab, 70, 24);
     assert!(shown.contains("Newer note"), "{shown}");
     assert!(shown.contains("NOTES"), "{shown}");
+}
+
+#[test]
+fn canceling_a_save_keeps_the_draft() {
+    let (memory, mut tab) = loaded();
+    memory.lock().unwrap().block = true;
+    press(&mut tab, KeyCode::Char('n'));
+    type_text(&mut tab, "Keep me");
+    control(&mut tab, 's');
+    assert!(tab.modal.is_none() && tab.running.is_some());
+    // Cancel while the write is blocked, before anything is saved.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !memory
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|call| call == "create")
+    {
+        assert!(Instant::now() < deadline, "the save did not start");
+        yield_now();
+    }
+    press(&mut tab, KeyCode::Esc);
+    memory.lock().unwrap().block = false;
+    settle(&mut tab);
+    match &tab.modal {
+        Some(super::Modal::Draft(draft)) => assert_eq!(draft.title.to_string(), "Keep me"),
+        _ => panic!("the draft was not restored"),
+    }
+    assert!(notice(&tab).contains("Canceled"), "{}", notice(&tab));
+    assert!(
+        !memory
+            .lock()
+            .unwrap()
+            .notes
+            .iter()
+            .any(|note| note.title == "Keep me")
+    );
+}
+
+#[test]
+fn a_confirmed_quit_happens_even_when_the_save_finishes() {
+    let (memory, mut tab) = loaded();
+    press(&mut tab, KeyCode::Char('n'));
+    type_text(&mut tab, "Done anyway");
+    control(&mut tab, 's');
+    // The fake ignores cancellation unless it is blocked, so the save succeeds.
+    tab.shutdown();
+    settle(&mut tab);
+    assert!(tab.take_quit_request());
+    assert!(
+        memory
+            .lock()
+            .unwrap()
+            .notes
+            .iter()
+            .any(|note| note.title == "Done anyway")
+    );
+}
+
+#[test]
+fn refreshing_during_an_operation_keeps_the_connection() {
+    let (memory, mut tab) = loaded();
+    memory.lock().unwrap().block = true;
+    press(&mut tab, KeyCode::Enter);
+    assert!(tab.running.is_some());
+    tab.connect = |_| bail!("switched connection");
+    press(&mut tab, KeyCode::Char('r'));
+    assert!(notice(&tab).contains("Still"), "{}", notice(&tab));
+    assert!(!tab.announce);
+    press(&mut tab, KeyCode::Esc);
+    memory.lock().unwrap().block = false;
+    settle(&mut tab);
+    assert!(tab.book.is_some());
 }

@@ -65,6 +65,13 @@ impl Theme {
     pub fn key(self) -> Style {
         self.accent().add_modifier(Modifier::BOLD)
     }
+    /// Underlined accent for a URL. Underline remains when color is off.
+    pub fn link(self) -> Style {
+        self.accent().add_modifier(Modifier::UNDERLINED)
+    }
+    pub fn plain(self) -> bool {
+        !self.color
+    }
     pub fn selected(self) -> Style {
         if self.color {
             self.accent().add_modifier(Modifier::BOLD)

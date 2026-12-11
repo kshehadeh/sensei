@@ -1,6 +1,7 @@
 mod capture;
 mod editor;
 mod feature;
+mod job;
 mod notes;
 pub(crate) mod prompt;
 mod recording;

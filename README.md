@@ -29,8 +29,9 @@ To use secrets:
 
 To use notes:
 
-- A Notion internal integration token, and a page you have shared with that
-  integration. Setup creates a database named `Sensei` under that page.
+- A Notion [internal integration token](https://developers.notion.com/guides/connections-and-tokens/internal-connections),
+  and a page you have shared with that integration. Setup creates a database
+  named `Sensei` under that page.
 
 To build:
 
@@ -236,10 +237,13 @@ for notes and secrets. Existing recordings, metadata, and transcripts stay.
 
 New Sensei settings go in this database. A new connection kind reuses the
 connection tables. A plain setting uses `config_preferences`. A new shape gets
-its own table in the same file on the next schema version. Tokens and other
-secrets stay in the system credential store, and the database keeps only an
-identifier. Do not add a new JSON or TOML file, and do not add a new key to
-`config.toml`. That file still holds `recordings_dir` and the coding agent.
+its own table in the same file on the next schema version. The catalog
+encryption key stays in the system credential store. A Notion integration
+token is stored with its notes connection in this database. A secrets
+connection stores an identifier here; the 1Password credential stays in the
+system credential store. Do not add a new JSON or TOML file, and do not add a
+new key to `config.toml`. That file still holds `recordings_dir` and the
+coding agent.
 
 #### Back up or move the catalog key
 
@@ -455,8 +459,10 @@ integration, and Sensei lists only the pages in that database. Pages anywhere
 else stay hidden. The title is the page's Name property. The body is Notion's
 markdown, read and written through Notion's markdown API.
 
-Create an internal integration at [notion.so/my-integrations](https://www.notion.so/my-integrations),
-copy its token, and share one page with the integration. Then:
+Follow [Notion's instructions](https://developers.notion.com/guides/connections-and-tokens/internal-connections)
+to create an internal integration and copy its token, then share one page with
+the integration. Setup asks for the token in the terminal: Enter submits it,
+Ctrl+T shows it, and Esc cancels. Then:
 
 ```sh
 sensei notes setup
@@ -466,9 +472,12 @@ sensei notes show "Week review"
 sensei notes list
 ```
 
-The token is saved in the system credential store under the connection id.
-`SENSEI_NOTION_TOKEN` supplies it for one run and is not written to the
-credential store. The catalog stores the page, database, and data source ids.
+The token is saved in the encrypted catalog with the connection, even when no
+page has been shared yet. Share a page with the integration and run
+`sensei notes setup` again; that run uses the saved token.
+`SENSEI_NOTION_TOKEN` supplies it for one run and is not written. The catalog
+key stays in the system credential store. The catalog also stores the page,
+database, and data source ids. Note text is never stored.
 
 An existing `~/.config/sensei/notes.json` is imported the first time and renamed
 to `notes.json.imported`.
@@ -500,7 +509,7 @@ that changed in Notion since you opened it is not overwritten.
 
 | Command | What it does |
 | --- | --- |
-| `setup [--parent PAGE] [--as ID]` | Save a token and create the `Sensei` database under a page. |
+| `setup [--parent PAGE] [--as ID]` | Save a token and create the `Sensei` database under a page. For a connection that already has its database, it replaces the token and keeps the notes. |
 | `status` | Check settings and access. It exits nonzero if something is wrong. |
 | `list [--json]` | List managed notes. Never reads their text. |
 | `show NAME`, `show --id ID` | Print a note's markdown. |
@@ -511,8 +520,7 @@ that changed in Notion since you opened it is not overwritten.
 | `connection add`, `list`, `default ID`, `remove ID` | Manage several connections. Removing one forgets the token and leaves the Notion database in place. |
 
 Add `-c ID` to any command to use a connection other than the default. Two
-notes with the same title need `--id`. A locked note is listed, and its text
-stays unread until it can be opened.
+notes with the same title need `--id`.
 
 ## Coding agent
 
@@ -598,7 +606,7 @@ Release tags (`vMAJOR.MINOR.PATCH`, on commits reachable from `main`) publish:
 | Linux | x86-64, ARM64 | `.tar.gz` |
 | Windows | x86-64 | `.zip` |
 
-Linux and Windows binaries support secrets and the recording library but **cannot record audio or use Notes yet**.
+Linux and Windows binaries support secrets, notes, and the recording library, but **cannot record audio**.
 macOS binaries are Developer ID signed and notarized using the same
 GoReleaser/Quill approach as store, with a microphone entitlement. Releases
 include `checksums.txt` and update the `sensei` cask in `kshehadeh/homebrew-tap`.

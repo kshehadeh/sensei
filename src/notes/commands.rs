@@ -1,8 +1,8 @@
 //! The `sensei notes` commands.
 
 use super::{
-    config::{Config, Connection},
-    definition, describe, open,
+    config::{Config, Connection, validate_id},
+    definition, describe, local_time, open,
     provider::{self, Check, Note, PROVIDERS, Preset, Provider, Summary},
     sort,
 };
@@ -16,13 +16,14 @@ use crate::{
     tui::widgets::printable,
 };
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Local, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use clap::CommandFactory;
 use serde::Serialize;
 use std::{
     io::{self, IsTerminal, Read},
     sync::Once,
 };
+use zeroize::Zeroizing;
 
 pub fn run(args: NotesArgs) -> Result<()> {
     let Some(command) = args.command else {
@@ -61,15 +62,12 @@ pub fn run(args: NotesArgs) -> Result<()> {
     }
 }
 
-/// Explain a wait, which is usually an Automation prompt that may have opened
-/// behind other windows.
+/// Explain a wait that has gone on long enough to cancel.
 fn patient(provider: &'static str) -> Control {
     let told = Once::new();
     Control::on_slow(move || {
         told.call_once(|| {
-            eprintln!(
-                "Waiting for {provider}. If it is asking for permission, its window may be behind others. Press Ctrl+C to cancel."
-            );
+            eprintln!("Still waiting for {provider}. Press Ctrl+C to cancel.");
         });
     })
 }
@@ -82,20 +80,45 @@ struct Session {
 
 impl Session {
     fn open(id: Option<&str>) -> Result<Self> {
-        let config = Config::open()?;
-        let (id, connection) = config.select(id)?;
-        let mut location = describe(connection);
-        if config.connections.len() > 1 {
+        let (id, connection, several) = {
+            let config = Config::open()?;
+            let (id, connection) = config.select(id)?;
+            (
+                id.to_string(),
+                connection.clone(),
+                config.connections.len() > 1,
+            )
+        };
+        let connection = super::adopt_keychain_token(&id, connection)?;
+        let mut location = describe(&connection);
+        if several {
             location = format!("{id}: {location}");
         }
-        let definition = definition(connection)?;
+        let definition = definition(&connection)?;
         let control = patient(definition.display_name);
         Ok(Self {
-            notes: open(connection, control)?,
+            notes: open(&connection, control)?,
             location: printable(&location),
             deletion: definition.deletion,
         })
     }
+}
+
+/// A Notion connection whose token is saved but whose database is not.
+fn unfinished(config: &Config) -> Option<String> {
+    let connection = config.connections.get(&config.default)?;
+    if connection.provider == "notion" && !database_ready(connection) {
+        Some(config.default.clone())
+    } else {
+        None
+    }
+}
+
+fn database_ready(connection: &Connection) -> bool {
+    connection
+        .settings
+        .get("database_id")
+        .is_some_and(|id| !id.is_empty())
 }
 
 fn update_config(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<Config> {
@@ -126,27 +149,60 @@ fn add_connection(console: &mut Console, args: ConnectArgs) -> Result<()> {
             &PROVIDERS[console.choose("Select a note taker", &names)?]
         }
     };
-    let id = {
+    let (id, replacing, saved_token, existing) = {
         let config = Config::open()?;
-        args.id
-            .clone()
-            .unwrap_or_else(|| config.suggest_id("notion"))
+        let id = args.id.clone().unwrap_or_else(|| {
+            unfinished(&config).unwrap_or_else(|| config.suggest_id(definition.name))
+        });
+        // Check the id before setup creates anything in the note-taking app.
+        validate_id(&id)?;
+        let saved = config.connections.get(&id);
+        let saved_token = saved
+            .and_then(|connection| connection.settings.get("token"))
+            .filter(|token| !token.is_empty())
+            .cloned();
+        // A finished connection keeps its notes. Setup only replaces its token.
+        let existing = saved
+            .filter(|connection| database_ready(connection))
+            .map(|connection| {
+                let mut settings = connection.settings.clone();
+                settings.remove("token");
+                settings
+            });
+        if existing.is_some() {
+            ensure!(
+                args.parent.is_none(),
+                "Connection {id:?} already has its database; leave out --parent to replace its token, or choose another id with --as"
+            );
+        }
+        (id, saved.is_some(), saved_token, existing)
     };
     let preset = Preset {
         parent: args.parent,
         connection_id: id.clone(),
+        token: saved_token.map(Zeroizing::new),
+        existing,
     };
     let connection = Connection {
         provider: definition.name.into(),
         settings: (definition.setup)(console, &preset, patient(definition.display_name))?,
     };
     let location = describe(&connection);
-    let saved = update_config(|config| config.add(&id, connection));
-    if saved.is_err() {
-        (definition.forget)(&id);
+    let config = update_config(|config| {
+        if config.connections.contains_key(&id) {
+            config.replace(&id, connection)
+        } else {
+            config.add(&id, connection)
+        }
+    })?;
+    // The catalog now holds the token. Drop a copy an older Sensei left in the keychain.
+    // A failed save leaves that copy alone, because it may be the only one.
+    (definition.forget)(&id);
+    if replacing {
+        println!("Updated connection {id:?} for {}.", printable(&location));
+    } else {
+        println!("Saved connection {id:?} for {}.", printable(&location));
     }
-    let config = saved?;
-    println!("Saved connection {id:?} for {}.", printable(&location));
     if config.default != id {
         println!(
             "The default connection is {:?}; change it with `sensei notes connection default {id}`.",
@@ -261,11 +317,11 @@ fn list(connection: Option<&str>, json: bool) -> Result<()> {
     }
     let mut rows = vec![["TITLE", "UPDATED", "ID"].map(String::from).to_vec()];
     rows.extend(notes.iter().map(|note| {
-        let mut title = note.title.clone();
-        if note.locked {
-            title.push_str(" (locked)");
-        }
-        vec![title, when(note.updated), note.id.clone()]
+        vec![
+            note.title.clone(),
+            local_time(note.updated),
+            note.id.clone(),
+        ]
     }));
     print_table(&rows)
 }
@@ -278,7 +334,6 @@ struct Entry<'a> {
     created: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     updated: Option<String>,
-    locked: bool,
 }
 
 fn entry(note: &Summary) -> Entry<'_> {
@@ -290,17 +345,7 @@ fn entry(note: &Summary) -> Entry<'_> {
         title: &note.title,
         created: stamp(note.created),
         updated: stamp(note.updated),
-        locked: note.locked,
     }
-}
-
-fn when(date: Option<DateTime<Utc>>) -> String {
-    date.map(|date| {
-        date.with_timezone(&Local)
-            .format("%Y-%m-%d %H:%M")
-            .to_string()
-    })
-    .unwrap_or_else(|| "-".into())
 }
 
 fn show(connection: Option<&str>, name: Option<&str>, id: Option<&str>) -> Result<()> {
@@ -335,7 +380,6 @@ fn edit(
     let markdown = read_markdown()?;
     let session = Session::open(connection)?;
     let note = find(&notes(&session)?, name, id)?;
-    ensure!(!note.locked, "This note is locked");
     let title = title.unwrap_or(&note.title);
     session
         .notes
@@ -366,7 +410,6 @@ fn delete(connection: Option<&str>, name: Option<&str>, id: Option<String>) -> R
 }
 
 fn read(session: &Session, note: &Summary) -> Result<Note> {
-    ensure!(!note.locked, "This note is locked");
     session.notes.read(&note.id)
 }
 

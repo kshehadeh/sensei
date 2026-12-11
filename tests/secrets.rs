@@ -831,3 +831,26 @@ fn interrupting_a_pull_removes_partial_content() {
     assert!(staged().is_none() && !world.home("out").exists());
     world.assert_clean();
 }
+
+/// Connections kept at `SENSEI_SECRETS_CONFIG` by an older Sensei move into the catalog.
+#[test]
+fn imports_connections_from_the_configured_legacy_file() {
+    let world = World::new();
+    let legacy = world.path("custom-secrets.json");
+    fs::write(
+        &legacy,
+        r#"{"version":2,"default":"work","connections":{"work":{"provider":"1password","settings":{"vault_id":"v1"}}}}"#,
+    )
+    .unwrap();
+    let legacy_path = legacy.to_string_lossy().to_string();
+    let listed = world.run(
+        &["connection", "list"],
+        None,
+        &[("SENSEI_SECRETS_CONFIG", legacy_path.as_str())],
+    );
+    assert!(listed.ok, "{}\n{}", listed.stdout, listed.stderr);
+    assert!(listed.stdout.contains("work"), "{}", listed.stdout);
+    assert!(!legacy.exists());
+    assert!(world.path("custom-secrets.json.imported").is_file());
+    assert_eq!(world.config()["default"], "work");
+}

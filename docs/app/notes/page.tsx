@@ -41,21 +41,28 @@ export default function NotesPage() {
       <h3>Connect Notion</h3>
       <ul>
         <li>
-          Create an internal integration at{" "}
-          <a href="https://www.notion.so/my-integrations">notion.so/my-integrations</a> and copy its token.
+          Create an internal integration by following{" "}
+          <a href="https://developers.notion.com/guides/connections-and-tokens/internal-connections">
+            Notion&apos;s instructions
+          </a>{" "}
+          and copy its token.
         </li>
-        <li>Share one Notion page with that integration.</li>
         <li>
-          Run <code>sensei notes setup</code>. Pass <code>--parent PAGE</code> to choose the page, or let
+          Share one Notion page with that integration. The token is saved even if you have not
+          shared a page yet; share one, then run <code>sensei notes setup</code> again.
+        </li>
+        <li>
+          Run <code>sensei notes setup</code>. It asks for the token in the terminal: Enter submits it,
+          Ctrl+T shows it, and Esc cancels. Pass <code>--parent PAGE</code> to choose the page, or let
           setup list the pages the integration can see.
         </li>
       </ul>
       <Term lines={["sensei notes setup", "sensei notes status"]} />
       <p>
-        The token is saved in the system credential store. The encrypted catalog at{" "}
-        <code>~/.config/sensei/sensei.db</code> stores the page, database, and data source ids, never the
-        token or the notes. An existing <code>notes.json</code> is imported once and renamed to{" "}
-        <code>notes.json.imported</code>.
+        The token is saved in the encrypted catalog at{" "}
+        <code>~/.config/sensei/sensei.db</code>, with the connection. Note text is never stored
+        there. The catalog key stays in the system credential store. An existing{" "}
+        <code>notes.json</code> is imported once and renamed to <code>notes.json.imported</code>.
       </p>
       <p>
         The <code>Sensei</code> database is the marker. A page you create in that database from Notion is

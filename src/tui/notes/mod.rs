@@ -1,22 +1,19 @@
 //! The Notes tab: read and write markdown that stays in a note-taking app.
 
-mod job;
-
 use super::{
     editor::TextField,
     feature::{Feature, QuitState},
+    job::Job,
     theme::theme,
     widgets::{self, Hint, Notice, Tone, field, heading, printable, truncate, width},
 };
 use crate::{
-    notes::{self, Summary, config, describe, provider::Provider, sort},
+    notes::{self, Summary, config, describe, local_time, provider::Provider, sort},
     process::{Cancelled, Control},
 };
 use anyhow::Result;
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use job::Job;
-pub(super) use job::WORKER_NAME;
 use ratatui::{
     prelude::*,
     widgets::{
@@ -25,6 +22,7 @@ use ratatui::{
 };
 use std::{sync::Arc, time::Instant};
 
+pub(super) const WORKER_NAME: &str = "sensei-notes";
 const SPLIT_MIN_WIDTH: u16 = 84;
 const LABEL_WIDTH: usize = 10;
 
@@ -42,19 +40,23 @@ struct Book {
 type Connect = fn(Option<&str>) -> Result<Option<Book>>;
 
 fn connect(id: Option<&str>) -> Result<Option<Book>> {
-    let loaded = config::Config::open()?;
-    if loaded.connections.is_empty() {
-        return Ok(None);
-    }
-    let (_, connection) = loaded.select(id)?;
-    let definition = notes::definition(connection)?;
+    let (connection_id, connection) = {
+        let loaded = config::Config::open()?;
+        if loaded.connections.is_empty() {
+            return Ok(None);
+        }
+        let (connection_id, connection) = loaded.select(id)?;
+        (connection_id.to_string(), connection.clone())
+    };
+    let connection = notes::adopt_keychain_token(&connection_id, connection)?;
+    let definition = notes::definition(&connection)?;
     let settings = connection.settings.clone();
     let open_with = definition.open;
     let open: OpenNotes = Arc::new(move |control| open_with(&settings, control));
     Ok(Some(Book {
         provider: definition.display_name,
         deletion: definition.deletion,
-        location: describe(connection),
+        location: describe(&connection),
         open,
     }))
 }
@@ -202,6 +204,11 @@ impl NotesTab {
     }
 
     fn load(&mut self) {
+        // The running operation belongs to the current connection, so keep it
+        // until that operation is done.
+        if self.is_busy() {
+            return;
+        }
         match (self.connect)(self.connection.as_deref()) {
             Ok(Some(book)) => {
                 self.book = Some(book);
@@ -244,7 +251,9 @@ impl NotesTab {
             return;
         };
         let open = book.open.clone();
-        let job = Job::start(move |control, _| work(open(control.clone())?.as_ref(), control));
+        let job = Job::start(WORKER_NAME, move |control, _| {
+            work(open(control.clone())?.as_ref(), control)
+        });
         self.running = Some(Running { label, job, kind });
     }
 
@@ -340,16 +349,8 @@ impl NotesTab {
                 } else {
                     self.state = State::Failed("Canceled before the notes were loaded.".into());
                 }
-                if self.quitting {
-                    self.quit = true;
-                }
             }
-            Err(error) => {
-                self.fail(&error);
-                if self.quitting {
-                    self.quit = true;
-                }
-            }
+            Err(error) => self.fail(&error),
         }
     }
 
@@ -380,13 +381,13 @@ impl NotesTab {
 
     fn change_failed(&mut self, draft: Draft, error: &anyhow::Error) {
         if error.is::<Cancelled>() {
+            // The edits are kept: the cancel may have come before anything was written.
             self.notify(
                 Tone::Warning,
-                "Canceled. Check the list: the note may already have been saved",
+                "Canceled. Check the list before saving again: the note may already have been saved",
             );
-            if self.quitting {
-                self.quit = true;
-            } else {
+            self.modal = Some(Modal::Draft(draft));
+            if !self.quitting {
                 self.load();
             }
         } else {
@@ -399,10 +400,6 @@ impl NotesTab {
         let Some(note) = self.current() else {
             return;
         };
-        if note.locked {
-            self.notify(Tone::Warning, "This note is locked");
-            return;
-        }
         let id = note.id.clone();
         if self.is_busy() {
             return;
@@ -446,7 +443,6 @@ impl NotesTab {
                         title,
                         created: None,
                         updated: existing.updated,
-                        locked: false,
                     }
                 }
                 None => notes.create(&title, &body)?,
@@ -585,9 +581,7 @@ impl Feature for NotesTab {
                             Tone::Warning,
                             "Canceled. Check the list: the note may already have been deleted",
                         );
-                        if self.quitting {
-                            self.quit = true;
-                        } else {
+                        if !self.quitting {
                             self.load();
                         }
                     } else {
@@ -596,6 +590,8 @@ impl Feature for NotesTab {
                 }
                 (_, result) => self.finish(result),
             }
+            // A confirmed quit waits only for the running operation, however it ended.
+            self.quit |= std::mem::take(&mut self.quitting);
         }
         Ok(())
     }
@@ -630,7 +626,7 @@ impl Feature for NotesTab {
             }
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
-            KeyCode::Char('r') => {
+            KeyCode::Char('r') if !self.is_busy() => {
                 self.announce = true;
                 self.load();
             }
@@ -1125,28 +1121,17 @@ impl NotesTab {
     }
 }
 
-fn when(date: Option<DateTime<Utc>>) -> String {
-    date.map(|date| {
-        date.with_timezone(&Local)
-            .format("%Y-%m-%d %H:%M")
-            .to_string()
-    })
-    .unwrap_or_else(|| "-".into())
-}
-
 fn note_row(note: &Summary, active: bool, columns: usize) -> ListItem<'static> {
     let theme = theme();
-    let date = when(note.updated);
-    let lock = if note.locked { "locked  " } else { "" };
-    let reserved = width(lock) + width(&date) + 1;
+    let date = local_time(note.updated);
+    let reserved = width(&date) + 1;
     let title = truncate(&note.title, columns.saturating_sub(reserved).max(1));
     let gap = columns.saturating_sub(width(&title) + reserved);
-    let mut spans = vec![Span::raw(title), Span::raw(" ".repeat(gap))];
-    if note.locked {
-        spans.push(Span::styled("locked", theme.warning()));
-        spans.push(Span::raw("  "));
-    }
-    spans.push(Span::styled(date, theme.muted()));
+    let spans = vec![
+        Span::raw(title),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(date, theme.muted()),
+    ];
     let line = Line::from(spans).style(if active {
         theme.selected()
     } else {
@@ -1167,17 +1152,10 @@ fn detail_lines(note: &Summary, location: &str, columns: usize) -> Vec<Line<'sta
         heading("Note", None),
         Line::styled(printable(&note.title), theme.title()),
         Line::default(),
-        field("Updated", LABEL_WIDTH, value(&when(note.updated))),
-        field("Created", LABEL_WIDTH, value(&when(note.created))),
+        field("Updated", LABEL_WIDTH, value(&local_time(note.updated))),
+        field("Created", LABEL_WIDTH, value(&local_time(note.created))),
         field("Where", LABEL_WIDTH, value(location)),
     ];
-    if note.locked {
-        lines.push(field(
-            "Access",
-            LABEL_WIDTH,
-            vec![Span::styled("Locked", theme.warning())],
-        ));
-    }
     lines.push(Line::default());
     lines.push(Line::styled(
         "Enter reads the markdown. Sensei does not keep a copy.",
@@ -1230,7 +1208,7 @@ fn draw_waiting(frame: &mut Frame, area: Rect, provider: &str) {
     frame.render_widget(
         Paragraph::new(vec![
             Line::styled(format!("◌ Waiting for {provider}"), theme.warning().bold()),
-            Line::raw("If it asks for permission, its window may be behind others. Esc cancels."),
+            Line::raw("Esc cancels."),
         ])
         .block(block),
         area,

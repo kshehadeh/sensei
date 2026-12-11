@@ -2,13 +2,13 @@
 
 mod batch;
 mod edit;
-mod job;
 mod picker;
 mod view;
 
 use super::{
     editor::TextField,
     feature::{Feature, QuitState},
+    job::{Job, Progress},
     theme::theme,
     widgets::{self, Hint, Notice, Tone, display_path, field, heading, printable, truncate, width},
 };
@@ -29,8 +29,6 @@ use batch::Review;
 use chrono::{DateTime, Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edit::{Change, Changed, Edit, Step};
-pub(super) use job::WORKER_NAME;
-use job::{Job, Progress};
 use ratatui::{
     prelude::*,
     widgets::{
@@ -46,6 +44,7 @@ use std::{
 use view::{Grouping, Row, Sort, View};
 use zeroize::Zeroizing;
 
+pub(super) const WORKER_NAME: &str = "sensei-secrets";
 const SPLIT_MIN_WIDTH: u16 = 84;
 const LABEL_WIDTH: usize = 11;
 
@@ -338,7 +337,7 @@ impl SecretsTab {
             return;
         };
         let open = vault.open.clone();
-        let job = Job::start(move |control, progress| {
+        let job = Job::start(WORKER_NAME, move |control, progress| {
             work(open(control.clone())?.as_ref(), control, progress)
         });
         self.running = Some(Running { label, job, kind });

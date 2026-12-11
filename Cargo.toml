@@ -1,6 +1,6 @@
 [package]
 name = "sensei"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.87"
 description = "Record audio on macOS, use files and text stored in 1Password, and keep markdown notes in Notion"

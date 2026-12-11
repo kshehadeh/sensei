@@ -31,7 +31,7 @@ pub enum Command {
     Devices,
     /// Use files and text stored in a password manager such as 1Password
     Secrets(secrets::SecretsArgs),
-    /// Keep markdown notes in a note-taking app such as Notes
+    /// Keep markdown notes in Notion
     Notes(notes::NotesArgs),
     /// Choose the coding agent that Sensei asks for suggestions
     Agent {

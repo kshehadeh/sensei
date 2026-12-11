@@ -1,9 +1,10 @@
 //! Notion, through an internal integration.
 //!
 //! A connection owns one database titled `Sensei`. Pages in that database are
-//! the notes Sensei manages. The integration token stays in the OS keychain.
-//! `SENSEI_NOTION_TOKEN` overrides it, and `SENSEI_NOTION_URL` replaces the
-//! API host so tests never call Notion.
+//! the notes Sensei manages. The integration token is a setting on the
+//! connection, so it is stored in the encrypted catalog. `SENSEI_NOTION_TOKEN`
+//! overrides it for one run and is not written. `SENSEI_NOTION_URL` replaces
+//! the API host so tests never call Notion.
 
 use super::provider::{Check, Definition, Note, Preset, Provider, Settings, SetupUi, Summary};
 use crate::process::Control;
@@ -17,6 +18,10 @@ const VERSION: &str = "2026-12-01";
 const DATABASE: &str = "Sensei";
 const TITLE: &str = "Name";
 const SERVICE: &str = "com.iwonderdesigns.sensei";
+const TOKEN: &str = "token";
+/// How to create an internal connection and copy its API token.
+const TOKEN_GUIDE: &str =
+    "https://developers.notion.com/guides/connections-and-tokens/internal-connections";
 
 pub const DEFINITION: Definition = Definition {
     name: "notion",
@@ -24,15 +29,25 @@ pub const DEFINITION: Definition = Definition {
     deletion: "Notion keeps a deleted note in Trash until you empty it.",
     setup: |ui, preset, control| setup(ui, preset, &control),
     open: |settings, control| Ok(Box::new(Notion::open(settings, control)?)),
-    describe: |_| format!("Notion database {DATABASE:?}"),
+    describe: describe_connection,
     forget: forget_token,
 };
 
 struct Notion {
     client: Client,
     parent_id: String,
+    database_id: String,
     data_source_id: String,
     connection_id: String,
+}
+
+/// Markdown read back from a page, and why it must not be written back.
+struct Document {
+    text: String,
+    /// The page was cut off, so this is not the whole note.
+    truncated: bool,
+    /// The page has blocks this markdown cannot round-trip.
+    unknown: bool,
 }
 
 struct Client {
@@ -42,6 +57,7 @@ struct Client {
     control: Control,
 }
 
+/// Remove a token left in the system credential store by an older Sensei.
 pub fn forget_token(id: &str) {
     if env_token().is_some() {
         return;
@@ -56,15 +72,6 @@ fn token_entry(id: &str) -> Result<keyring::Entry> {
         .context("Cannot access the Notion credential")
 }
 
-fn save_token(id: &str, token: &str) -> Result<()> {
-    if env_token().is_some() {
-        return Ok(());
-    }
-    token_entry(id)?
-        .set_secret(token.as_bytes())
-        .context("Cannot save the Notion token in the system credential store")
-}
-
 fn env_token() -> Option<Zeroizing<String>> {
     std::env::var("SENSEI_NOTION_TOKEN")
         .ok()
@@ -72,19 +79,57 @@ fn env_token() -> Option<Zeroizing<String>> {
         .map(Zeroizing::new)
 }
 
-fn load_token(id: &str) -> Result<Zeroizing<String>> {
+/// A token saved by an older Sensei in the system credential store.
+pub(crate) fn legacy_keychain_token(id: &str) -> Result<Option<String>> {
+    if env_token().is_some() {
+        return Ok(None);
+    }
+    // A missing credential service means there is no older token to move.
+    // Setup and everyday notes commands must not require the keychain.
+    let Ok(entry) = token_entry(id) else {
+        return Ok(None);
+    };
+    match entry.get_secret() {
+        Ok(secret) => String::from_utf8(secret)
+            .context("The saved Notion token is not text")
+            .map(Some),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => Ok(None),
+    }
+}
+
+fn load_token(settings: &Settings, id: &str) -> Result<Zeroizing<String>> {
     if let Some(token) = env_token() {
         return Ok(token);
     }
-    match token_entry(id)?.get_secret() {
-        Ok(secret) => String::from_utf8(secret)
-            .context("The saved Notion token is not text")
-            .map(Zeroizing::new),
-        Err(keyring::Error::NoEntry) => {
-            bail!("No Notion token for this connection. Run `sensei notes setup`")
-        }
-        Err(error) => Err(error).context("Cannot read the Notion token"),
+    if let Some(token) = settings.get(TOKEN).filter(|token| !token.is_empty()) {
+        return Ok(Zeroizing::new(token.clone()));
     }
+    legacy_keychain_token(id)?
+        .map(Zeroizing::new)
+        .context("No Notion token for this connection. Run `sensei notes setup`")
+}
+
+/// Token to keep in the catalog. An environment override is never written.
+fn token_to_store(preset: &Preset, entered: &str, from_env: bool) -> Option<String> {
+    let token = if from_env {
+        preset.token.as_deref().map(String::as_str).unwrap_or("")
+    } else {
+        entered
+    };
+    let token = token.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+fn remember(mut settings: Settings, token: Option<String>) -> Settings {
+    if let Some(token) = token {
+        settings.insert(TOKEN.into(), token);
+    }
+    settings
 }
 
 fn agent() -> ureq::Agent {
@@ -122,13 +167,13 @@ impl Client {
             .header("Content-Type", "application/json")
     }
 
-    fn open(connection_id: &str, control: Control) -> Result<Self> {
-        Ok(Self {
+    fn with_token(token: Zeroizing<String>, control: Control) -> Self {
+        Self {
             agent: agent(),
             base: api_base(),
-            token: load_token(connection_id)?,
+            token,
             control,
-        })
+        }
     }
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
@@ -174,17 +219,57 @@ impl Client {
     }
 }
 
+fn describe_connection(settings: &Settings) -> String {
+    if settings.get("database_id").is_some_and(|id| !id.is_empty()) {
+        format!("Notion database {DATABASE:?}")
+    } else {
+        "Notion (token saved, no page yet)".into()
+    }
+}
+
+fn token_prompt() -> String {
+    format!(
+        "Notion integration token\n\
+         Create one, then paste it here. It is saved in the encrypted catalog.\n\
+         {TOKEN_GUIDE}"
+    )
+}
+
 fn setup(ui: &mut dyn SetupUi, preset: &Preset, control: &Control) -> Result<Settings> {
-    let token = match env_token() {
-        Some(token) => token,
-        None => ui.secret("Notion integration token")?,
+    if let Some(existing) = &preset.existing {
+        return replace_token(ui, preset, existing, control);
+    }
+    let from_env = env_token();
+    let token = if let Some(token) = from_env.clone() {
+        token
+    } else if let Some(token) = preset
+        .token
+        .clone()
+        .filter(|token| !token.trim().is_empty())
+    {
+        token
+    } else if let Some(token) = legacy_keychain_token(&preset.connection_id)? {
+        Zeroizing::new(token)
+    } else {
+        ui.secret(&token_prompt())?
     };
     ensure!(!token.trim().is_empty(), "A Notion token is required");
-    save_token(&preset.connection_id, token.trim())?;
-    let client = Client::open(&preset.connection_id, control.clone())?;
+    let stored = token_to_store(preset, token.trim(), from_env.is_some());
+    let client = Client::with_token(Zeroizing::new(token.trim().to_string()), control.clone());
     let parent = match &preset.parent {
         Some(id) => id.clone(),
-        None => choose_parent(ui, &client)?,
+        None => match choose_parent(ui, &client)? {
+            Some(id) => id,
+            None => {
+                ui.info(&format!(
+                    "The token is saved. Share a Notion page with this integration, then run `sensei notes setup` again.\n{TOKEN_GUIDE}"
+                ));
+                return Ok(remember(
+                    Settings::from([("connection_id".into(), preset.connection_id.clone())]),
+                    stored,
+                ));
+            }
+        },
     };
     let created = client
         .call(
@@ -212,23 +297,67 @@ fn setup(ui: &mut dyn SetupUi, preset: &Preset, control: &Control) -> Result<Set
     ui.info(&format!(
         "Created a database named {DATABASE:?}. Sensei shows only the pages in it."
     ));
-    Ok(Settings::from([
-        ("connection_id".into(), preset.connection_id.clone()),
-        ("parent_id".into(), parent),
-        ("database_id".into(), database),
-        ("data_source_id".into(), data_source),
-    ]))
+    Ok(remember(
+        Settings::from([
+            ("connection_id".into(), preset.connection_id.clone()),
+            ("parent_id".into(), parent),
+            ("database_id".into(), database),
+            ("data_source_id".into(), data_source),
+        ]),
+        stored,
+    ))
 }
 
-fn choose_parent(ui: &mut dyn SetupUi, client: &Client) -> Result<String> {
+/// Ask for a new token for a connection that already has its database, and
+/// keep that database. The token must be able to reach it.
+fn replace_token(
+    ui: &mut dyn SetupUi,
+    preset: &Preset,
+    existing: &Settings,
+    control: &Control,
+) -> Result<Settings> {
+    let data_source = existing
+        .get("data_source_id")
+        .filter(|id| !id.is_empty())
+        .context("This connection has no database yet")?;
+    let from_env = env_token();
+    let token = match from_env.clone() {
+        Some(token) => token,
+        None => ui.secret(&token_prompt())?,
+    };
+    ensure!(!token.trim().is_empty(), "A Notion token is required");
+    let stored = token_to_store(preset, token.trim(), from_env.is_some());
+    let client = Client::with_token(Zeroizing::new(token.trim().to_string()), control.clone());
+    client
+        .call("GET", &format!("/v1/data_sources/{data_source}"), None)
+        .with_context(|| {
+            format!(
+                "This token cannot reach the {DATABASE:?} database. Share the page that holds it with the integration"
+            )
+        })?;
+    ui.info(&format!(
+        "The token can reach the {DATABASE:?} database. Your notes stay where they are."
+    ));
+    let mut settings = existing.clone();
+    settings.remove(TOKEN);
+    Ok(remember(settings, stored))
+}
+
+/// `Ok(None)` when the integration cannot see a page yet. The token stays saved.
+fn choose_parent(ui: &mut dyn SetupUi, client: &Client) -> Result<Option<String>> {
     let found = client.call(
         "POST",
         "/v1/search",
         Some(&json!({
             "filter": {"property": "object", "value": "page"},
-            "page_size": 25
+            "page_size": 100
         })),
     )?;
+    if found["has_more"].as_bool() == Some(true) {
+        ui.info(
+            "Notion has more shared pages than this list. Pass --parent PAGE for a page that is not listed.",
+        );
+    }
     let pages = found["results"]
         .as_array()
         .context("Cannot list Notion pages")?;
@@ -239,20 +368,19 @@ fn choose_parent(ui: &mut dyn SetupUi, client: &Client) -> Result<String> {
             Some((id, page_title(page)))
         })
         .collect();
-    ensure!(
-        !choices.is_empty(),
-        "Share a Notion page with this integration, then run `sensei notes setup` again."
-    );
+    if choices.is_empty() {
+        return Ok(None);
+    }
     if choices.len() == 1 {
         ui.info(&format!("Using the only shared page, {:?}.", choices[0].1));
-        return Ok(choices.remove(0).0);
+        return Ok(Some(choices.remove(0).0));
     }
     let labels: Vec<String> = choices.iter().map(|(_, title)| title.clone()).collect();
     let index = ui.choose(
         "Select the page that will hold the Sensei database",
         &labels,
     )?;
-    Ok(choices.remove(index).0)
+    Ok(Some(choices.remove(index).0))
 }
 
 fn page_title(page: &Value) -> String {
@@ -319,7 +447,6 @@ fn summary_of(page: &Value) -> Result<Summary> {
             .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
             .map(|stamp| stamp.with_timezone(&Utc)),
         updated: edited(page),
-        locked: false,
     })
 }
 
@@ -333,22 +460,46 @@ impl Notion {
                 .with_context(|| format!("This connection has no {key}. Run `sensei notes setup`"))
         };
         let connection_id = need("connection_id")?;
+        let page = |key: &str| {
+            settings
+                .get(key)
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .context(
+                    "The Notion token is saved, but no page is connected yet. Share a page with the integration, then run `sensei notes setup` again.",
+                )
+        };
         Ok(Self {
-            client: Client::open(&connection_id, control)?,
-            parent_id: need("parent_id")?,
-            data_source_id: need("data_source_id")?,
+            client: Client::with_token(load_token(settings, &connection_id)?, control),
+            parent_id: page("parent_id")?,
+            database_id: page("database_id")?,
+            data_source_id: page("data_source_id")?,
             connection_id,
+        })
+    }
+
+    fn document(&self, id: &str) -> Result<Document> {
+        let markdown = self.client.call(
+            "GET",
+            &format!("/v1/pages/{id}/markdown?markdown_version=v2"),
+            None,
+        )?;
+        Ok(Document {
+            text: markdown["markdown"].as_str().unwrap_or("").to_string(),
+            truncated: markdown["truncated"].as_bool() == Some(true),
+            unknown: markdown["unknown_block_ids"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty()),
         })
     }
 
     fn page(&self, id: &str) -> Result<Value> {
         let page = self.client.call("GET", &format!("/v1/pages/{id}"), None)?;
-        let parent = page["parent"]["data_source_id"]
-            .as_str()
-            .or_else(|| page["parent"]["database_id"].as_str());
+        let in_source =
+            page["parent"]["data_source_id"].as_str() == Some(self.data_source_id.as_str());
+        let in_database = page["parent"]["database_id"].as_str() == Some(self.database_id.as_str());
         ensure!(
-            parent == Some(self.data_source_id.as_str())
-                || page["parent"]["database_id"].as_str() == Some(self.data_source_id.as_str()),
+            in_source || in_database,
             "That note is not in the managed database"
         );
         ensure!(
@@ -374,7 +525,10 @@ impl Provider for Notion {
             Err(error) => report(Check::failed(
                 "Database",
                 format!("{error:#}"),
-                Some("run `sensei notes setup` again".into()),
+                Some(format!(
+                    "share the database's page with the integration, or replace the token with `sensei notes setup --as {}`",
+                    self.connection_id
+                )),
             )),
         }
     }
@@ -383,7 +537,7 @@ impl Provider for Notion {
         let mut notes = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let mut body = json!({});
+            let mut body = json!({"page_size": 100});
             if let Some(cursor) = &cursor {
                 body["start_cursor"] = json!(cursor);
             }
@@ -396,7 +550,9 @@ impl Provider for Notion {
                 .as_array()
                 .context("Cannot understand the pages Notion returned")?;
             for result in results {
-                if result["in_trash"].as_bool() == Some(true) {
+                if result["in_trash"].as_bool() == Some(true)
+                    || result["archived"].as_bool() == Some(true)
+                {
                     continue;
                 }
                 notes.push(summary_of(result)?);
@@ -414,15 +570,14 @@ impl Provider for Notion {
 
     fn read(&self, id: &str) -> Result<Note> {
         let page = self.page(id)?;
-        let markdown = self.client.call(
-            "GET",
-            &format!("/v1/pages/{id}/markdown?markdown_version=v2"),
-            None,
-        )?;
-        let body = markdown["markdown"].as_str().unwrap_or("").to_string();
+        let document = self.document(id)?;
+        ensure!(
+            !document.truncated,
+            "This note is too large for Sensei to read in full. Open it in Notion so the rest is not lost."
+        );
         Ok(Note {
             summary: summary_of(&page)?,
-            markdown: body,
+            markdown: document.text,
         })
     }
 
@@ -450,24 +605,53 @@ impl Provider for Notion {
     ) -> Result<()> {
         let title = validate(title, markdown)?;
         let current = self.page(id)?;
+        let document = self.document(id)?;
+        // Replacing a partial read would delete the part Sensei never received.
         ensure!(
-            edited(&current) == updated,
-            "This note changed in Notion. Open it again before saving."
+            !document.truncated,
+            "This note is too large for Sensei to read in full. Open it in Notion so the rest is not lost."
         );
-        self.client.call(
-            "PATCH",
-            &format!("/v1/pages/{id}"),
-            Some(&json!({"properties": title_property(&title)})),
-        )?;
-        self.client.call(
-            "PATCH",
-            &format!("/v1/pages/{id}/markdown"),
-            Some(&json!({
-                "markdown_version": "v2",
-                "type": "replace_content",
-                "replace_content": {"new_str": markdown}
-            })),
-        )?;
+        ensure!(
+            !document.unknown,
+            "This note contains content Sensei cannot rewrite. Open it in Notion."
+        );
+        if edited(&current) != updated {
+            if page_title(&current) == title && document.text == markdown {
+                return Ok(());
+            }
+            bail!("This note changed in Notion. Open it again before saving.");
+        }
+        // Write the body first. A rejected body then leaves the title unchanged,
+        // so saving can be tried again.
+        if document.text != markdown {
+            self.client
+                .call(
+                    "PATCH",
+                    &format!("/v1/pages/{id}/markdown"),
+                    Some(&json!({
+                        "markdown_version": "v2",
+                        "type": "replace_content",
+                        "replace_content": {"new_str": markdown}
+                    })),
+                )
+                .context("Cannot save the note")?;
+        }
+        if page_title(&current) != title {
+            let saved_body = document.text != markdown;
+            self.client
+                .call(
+                    "PATCH",
+                    &format!("/v1/pages/{id}"),
+                    Some(&json!({"properties": title_property(&title)})),
+                )
+                .with_context(|| {
+                    if saved_body {
+                        "The note text was saved, but the title was not. Open the note again before renaming it."
+                    } else {
+                        "Cannot rename the note"
+                    }
+                })?;
+        }
         Ok(())
     }
 
@@ -485,5 +669,44 @@ impl Provider for Notion {
         let page = self.page(id)?;
         let url = page["url"].as_str().context("Notion page has no link")?;
         crate::secrets::open_link(url, &self.client.control)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preset(token: Option<&str>) -> Preset {
+        Preset {
+            parent: None,
+            connection_id: "notion".into(),
+            token: token.map(|token| Zeroizing::new(token.into())),
+            existing: None,
+        }
+    }
+
+    #[test]
+    fn an_environment_token_is_not_written_to_the_catalog() {
+        assert_eq!(
+            token_to_store(&preset(Some("saved-token")), "from-env", true).as_deref(),
+            Some("saved-token")
+        );
+        assert_eq!(token_to_store(&preset(None), "from-env", true), None);
+        assert_eq!(
+            token_to_store(&preset(None), "  pasted  ", false).as_deref(),
+            Some("pasted")
+        );
+        assert_eq!(token_to_store(&preset(None), "   ", false), None);
+    }
+
+    #[test]
+    fn remember_stores_only_a_real_token() {
+        let settings = remember(
+            Settings::from([("connection_id".into(), "notion".into())]),
+            Some("pasted".into()),
+        );
+        assert_eq!(settings.get("token").map(String::as_str), Some("pasted"));
+        let settings = remember(settings, None);
+        assert_eq!(settings.get("token").map(String::as_str), Some("pasted"));
     }
 }

@@ -80,8 +80,12 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
-/// `secrets.json` beside the catalog. Read once, on the first open.
+/// `secrets.json` beside the catalog, or the file `SENSEI_SECRETS_CONFIG`
+/// named before connections moved into the catalog. Read once, on the first open.
 fn legacy_path() -> Result<PathBuf> {
+    if let Some(path) = env_path("SENSEI_SECRETS_CONFIG") {
+        return Ok(path);
+    }
     let catalog = crate::catalog::Catalog::default_path()?;
     let directory = catalog
         .parent()
@@ -445,5 +449,31 @@ mod tests {
         // Importing never replaces connections that are already in use.
         assert!(config.import(store).is_err());
         assert!(Config::default().import(Config::default()).is_err());
+    }
+
+    #[test]
+    fn going_back_to_default_preferences_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog =
+            crate::catalog::Catalog::open_with_test_key(&dir.path().join("sensei.db")).unwrap();
+        let mut config = Config::default();
+        config.add("work", connection()).unwrap();
+        config.rename_guidance = "kebab-case".into();
+        config.tui_view = TuiView {
+            grouping: "tag".into(),
+            sort_by: "updated".into(),
+            descending: true,
+        };
+        catalog
+            .write_settings("secrets", &config.stored(), &config.preference_map())
+            .unwrap();
+        config.rename_guidance.clear();
+        config.tui_view = TuiView::default();
+        catalog
+            .write_settings("secrets", &config.stored(), &config.preference_map())
+            .unwrap();
+        let saved = Config::from_catalog(&catalog).unwrap();
+        assert!(saved.rename_guidance.is_empty());
+        assert_eq!(saved.tui_view, TuiView::default());
     }
 }
