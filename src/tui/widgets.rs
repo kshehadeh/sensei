@@ -1,4 +1,5 @@
 use super::theme::theme;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     prelude::*,
     widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap},
@@ -275,19 +276,133 @@ pub fn dialog(
     inner
 }
 
-/// A labelled single-line text field, four rows tall. The terminal cursor is
-/// placed at the insertion point while focused.
-pub fn input(
+/// Apply a key to a text field edited at its end.
+pub fn edit_text(text: &mut String, key: KeyEvent) {
+    match key.code {
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
+        KeyCode::Char(ch)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            text.push(ch)
+        }
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        _ => {}
+    }
+}
+
+/// Append a paste to a single-line field. Line breaks at the ends are dropped
+/// so a copied line never submits or splits; other controls become spaces.
+pub fn paste_line(text: &mut String, pasted: &str) {
+    text.extend(
+        pasted
+            .trim_matches(['\r', '\n'])
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch }),
+    );
+}
+
+/// Like [`edit_text`] for multi-line fields. Plain Enter is left to the dialog
+/// so a stray line break never ends up in the text.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the Secrets tab"))]
+pub fn edit_multiline(text: &mut String, key: KeyEvent) {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let modified_enter = key.code == KeyCode::Enter
+        && key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
+    if modified_enter || (control && key.code == KeyCode::Char('j')) {
+        text.push('\n');
+    } else {
+        edit_text(text, key);
+    }
+}
+
+/// Append a paste to a multi-line field, or explain why it would be altered.
+/// Terminals send line breaks in a paste as carriage returns, so these are
+/// always normalized to line feeds.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the Secrets tab"))]
+pub fn paste_multiline(text: &mut String, pasted: &str) -> Result<(), &'static str> {
+    let pasted = pasted.replace("\r\n", "\n").replace('\r', "\n");
+    if pasted
+        .chars()
+        .any(|ch| ch == '\u{fffd}' || (ch.is_control() && ch != '\n' && ch != '\t'))
+    {
+        return Err("The paste is not plain text; add it as a file instead");
+    }
+    text.push_str(&pasted);
+    Ok(())
+}
+
+/// Split text into display rows of at most `columns` cells.
+fn wrap_rows(text: &str, columns: usize) -> Vec<String> {
+    let mut rows = vec![];
+    for line in text.split('\n') {
+        let mut row = String::new();
+        let mut used = 0;
+        for grapheme in line.replace('\t', "    ").graphemes(true) {
+            let cells = width(grapheme);
+            if used + cells > columns && used > 0 {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push_str(grapheme);
+            used += cells;
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// A labelled multi-line field that fills `area` and keeps its end in view.
+/// A masked field shows only that it has content, never its length.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the Secrets tab"))]
+pub fn text_area(
     frame: &mut Frame,
     area: Rect,
     label: &str,
     value: &str,
     placeholder: &str,
+    masked: bool,
     focused: bool,
 ) {
+    let inner = field_frame(frame, area, label, focused);
+    if value.is_empty() {
+        frame.render_widget(
+            Paragraph::new(placeholder.to_string()).style(theme().muted()),
+            inner,
+        );
+    }
+    let mut rows = if masked && !value.is_empty() {
+        vec!["••••••••".to_string()]
+    } else {
+        // Leave a cell for the cursor after a full row.
+        wrap_rows(value, usize::from(inner.width.saturating_sub(1)).max(1))
+    };
+    rows.drain(..rows.len().saturating_sub(usize::from(inner.height)));
+    let cursor = Position::new(
+        inner.x + (rows.last().map_or(0, |row| width(row)) as u16).min(inner.width.max(1) - 1),
+        inner.y + (rows.len() as u16).saturating_sub(1),
+    );
+    if !value.is_empty() {
+        frame.render_widget(
+            Paragraph::new(rows.into_iter().map(Line::raw).collect::<Vec<_>>()),
+            inner,
+        );
+    }
+    if focused && inner.width > 0 && inner.height > 0 {
+        frame.set_cursor_position(cursor);
+    }
+}
+
+/// Draw a field's label and border, returning the area for its text.
+fn field_frame(frame: &mut Frame, area: Rect, label: &str, focused: bool) -> Rect {
     let theme = theme();
     let [label_area, field_area] =
-        Layout::vertical([Constraint::Length(1), Constraint::Length(3)]).areas(area);
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     frame.render_widget(
         Paragraph::new(label.to_string()).style(if focused {
             theme.title()
@@ -306,6 +421,25 @@ pub fn input(
         .padding(Padding::horizontal(1));
     let inner = block.inner(field_area);
     frame.render_widget(block, field_area);
+    inner
+}
+
+/// A labelled single-line text field, four rows tall. The terminal cursor is
+/// placed at the insertion point while focused.
+pub fn input(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+) {
+    let theme = theme();
+    let area = Rect {
+        height: area.height.min(4),
+        ..area
+    };
+    let inner = field_frame(frame, area, label, focused);
     if value.is_empty() {
         frame.render_widget(
             Paragraph::new(placeholder.to_string()).style(theme.muted()),
@@ -381,5 +515,59 @@ mod tests {
         }
         let error = text(&Notice::new(Tone::Error, "boom").line());
         assert_eq!(error, " ✗ ERROR  boom");
+    }
+
+    #[test]
+    fn single_line_paste_never_adds_line_breaks() {
+        let mut text = String::from("a");
+        paste_line(&mut text, "b c\r\n");
+        assert_eq!(text, "ab c");
+        paste_line(&mut text, "\rd\re\tf\u{1b}");
+        assert_eq!(text, "ab cd e f ");
+    }
+
+    #[test]
+    fn multiline_editing_keeps_pasted_text() {
+        let mut text = String::new();
+        paste_multiline(&mut text, "one\r\ntwo\r\tthree\n").unwrap();
+        assert_eq!(text, "one\ntwo\n\tthree\n");
+        assert!(paste_multiline(&mut text, "\u{1b}[31m").is_err());
+        assert_eq!(text, "one\ntwo\n\tthree\n");
+        text.clear();
+        for (code, modifiers) in [
+            (KeyCode::Char('a'), KeyModifiers::NONE),
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Enter, KeyModifiers::ALT),
+            (KeyCode::Char('j'), KeyModifiers::CONTROL),
+            (KeyCode::Char('b'), KeyModifiers::NONE),
+        ] {
+            edit_multiline(&mut text, KeyEvent::new(code, modifiers));
+        }
+        assert_eq!(text, "a\n\nb");
+    }
+
+    #[test]
+    fn text_area_masks_content_and_follows_its_end() {
+        use ratatui::backend::TestBackend;
+        let render = |value: &str, masked: bool| {
+            let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+            terminal
+                .draw(|frame| text_area(frame, frame.area(), "Text", value, "Empty", masked, true))
+                .unwrap();
+            terminal.backend().to_string()
+        };
+        assert!(render("", true).contains("Empty"));
+        // The mask reveals neither the text nor its length.
+        assert_eq!(render("hunter2", true), render(&"x\n".repeat(40), true));
+        assert!(!render("hunter2", true).contains("hunter2"));
+        let shown = render("1st\n2nd\n3rd\n4th\n5th", false);
+        assert!(shown.contains("5th") && !shown.contains("1st"), "{shown}");
+        for (width, height) in [(1, 1), (3, 3), (4, 6)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| text_area(frame, frame.area(), "T", "项目\tx", "", false, true))
+                .unwrap();
+        }
+        assert_eq!(wrap_rows("项目ab", 4), ["项目", "ab"]);
     }
 }

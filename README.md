@@ -77,6 +77,8 @@ Feedback depends on severity:
   **RECORDING FAILED** banner replaces the recording banner with the source and
   the reason, and the header shows `✗ recording failed`. It stays while you
   browse; press `n` to try again or `x` (or Esc) to dismiss it.
+- If the catalog cannot be opened, the Recording tab shows the reason instead of
+  closing Sensei; fix the problem and press `r` to try again.
 
 Colors follow your terminal palette and are never the only signal: every state
 also has a symbol or label. Set `NO_COLOR=1` (or use `TERM=dumb`) for a
@@ -102,8 +104,9 @@ monochrome theme that uses bold, dim, and reverse video instead.
 | q / Ctrl+C | Quit; during capture, confirm stopping and saving first |
 | Esc | Cancel a dialog, dismiss a failure banner, or quit when neither is open |
 
-In an input dialog, type to append, Backspace to remove, and Ctrl+U to clear a
-field. Tab switches fields; Enter advances from key to value, then saves.
+In an input dialog, type or paste to append, Backspace to remove, and Ctrl+U to
+clear a field. Line breaks around a paste are dropped, and pasted text never
+triggers shortcuts in terminals that support bracketed paste. Tab switches fields; Enter advances from key to value, then saves.
 Ctrl+S also saves metadata. Metadata is displayed in the right details pane.
 Use `a` with an existing key to update its value. There is no separate metadata
 manager or shortcut for deleting individual entries. Metadata changes never

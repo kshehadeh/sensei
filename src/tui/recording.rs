@@ -1,5 +1,6 @@
 use super::{
     capture::{Message, Session},
+    feature::{Feature, QuitState},
     theme::theme,
     widgets::{self, Hint, Notice, Tone, field, heading, truncate, truncate_start, width},
 };
@@ -159,6 +160,21 @@ impl RecordingTab {
         self.notify(tone, text);
     }
 
+    /// Start a fixture capture that runs until it is stopped.
+    #[cfg(test)]
+    pub(super) fn record_for_tests(&mut self) {
+        self.start_session = |_| {
+            Session::spawn(|stop, mut emit| {
+                emit(Event::Progress(Duration::from_secs(5)));
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                Ok(())
+            })
+        };
+        self.start(Source::System, String::new(), false);
+    }
+
     fn with_catalog(catalog: Catalog) -> Self {
         Self {
             catalog,
@@ -260,45 +276,6 @@ impl RecordingTab {
             None => false,
         };
         self.scroll = 0;
-        Ok(())
-    }
-
-    pub fn tick(&mut self) -> Result<()> {
-        self.tick_transcription();
-        if self
-            .notice
-            .as_ref()
-            .is_some_and(|notice| notice.expired(Instant::now()))
-        {
-            self.notice = None;
-        }
-        let mut messages = vec![];
-        if let Some(session) = &self.session {
-            loop {
-                match session.receiver.try_recv() {
-                    Ok(message) => {
-                        let done = matches!(message, Message::Finished(_));
-                        messages.push(message);
-                        if done {
-                            break;
-                        }
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        messages.push(Message::Finished(Err(
-                            "Recording worker disconnected".into()
-                        )));
-                        break;
-                    }
-                }
-            }
-        }
-        for message in messages {
-            match message {
-                Message::Event(event) => self.capture_event(event),
-                Message::Finished(result) => self.finish(result)?,
-            }
-        }
         Ok(())
     }
 
@@ -437,32 +414,6 @@ impl RecordingTab {
         Ok(())
     }
 
-    pub fn has_modal(&self) -> bool {
-        self.modal.is_some()
-    }
-    pub fn should_exit(&self) -> bool {
-        self.exit
-    }
-    pub fn footer_notice(&self) -> Option<&Notice> {
-        self.notice.as_ref().filter(|notice| {
-            !notice.is_toast() || matches!(self.modal, Some(Modal::Transcript { .. }))
-        })
-    }
-    pub fn request_quit(&mut self) {
-        if self.session.is_some() {
-            self.modal = Some(Modal::Quit);
-        } else {
-            self.exit = true;
-        }
-    }
-    pub fn shutdown(&mut self) {
-        if self.session.is_some() {
-            self.exit_after_save = true;
-            self.stop();
-        } else {
-            self.exit = true;
-        }
-    }
     fn stop(&mut self) {
         if let Some(session) = &self.session {
             session.stop();
@@ -494,87 +445,6 @@ impl RecordingTab {
             name: Some(name),
             live_transcription,
         }));
-    }
-
-    pub fn key(&mut self, key: KeyEvent) -> Result<()> {
-        if let Some(modal) = self.modal.take() {
-            self.modal_key(modal, key)?;
-            return Ok(());
-        }
-        // Notices describe the last action; the next one replaces or clears them.
-        self.notice = None;
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('x') if self.failure.is_some() => self.failure = None,
-            KeyCode::Char('q') | KeyCode::Esc => self.request_quit(),
-            KeyCode::Char('?') => self.modal = Some(Modal::Help),
-            KeyCode::Char('n') if self.session.is_none() => self.open_source_picker(),
-            KeyCode::Char('s') => self.stop(),
-            KeyCode::Char('t') => {
-                if let Err(error) = self.open_or_transcribe() {
-                    self.notify(
-                        Tone::Error,
-                        format!("Cannot open or start transcription: {error:#}"),
-                    );
-                }
-            }
-            KeyCode::Char('r') => {
-                if self.speech_unavailable.is_some() && self.speech_check.is_none() {
-                    self.speech_check = Some(transcription::check());
-                }
-                match self.refresh(true) {
-                    Ok(()) if self.notice.is_none() => {
-                        let count = self.recordings.len();
-                        self.notify(
-                            Tone::Info,
-                            format!("Library refreshed · {count} {}", plural(count)),
-                        );
-                    }
-                    Ok(()) => {}
-                    Err(error) => self.notify(Tone::Error, format!("{error:#}")),
-                }
-            }
-            KeyCode::Char('i') => self.modal = Some(Modal::Import(String::new())),
-            KeyCode::Char('a') if self.current().is_some() => self.new_metadata(),
-            KeyCode::Char('e') => {
-                if let Some(recording) = self.current() {
-                    self.modal = Some(Modal::Rename {
-                        id: recording.id,
-                        value: recording.name.clone().unwrap_or_default(),
-                    });
-                }
-            }
-            KeyCode::Char('d') | KeyCode::Delete => {
-                if let Some(recording) = self.current() {
-                    if self.is_recording(&recording.path) {
-                        self.notify(Tone::Warning, "Stop recording before deleting this file");
-                    } else {
-                        self.modal = Some(Modal::Delete {
-                            id: recording.id,
-                            path: recording.path.clone(),
-                            name: display_name(recording),
-                        });
-                    }
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1)?,
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1)?,
-            KeyCode::Home | KeyCode::Char('g') => {
-                self.selected.select(if self.recordings.is_empty() {
-                    None
-                } else {
-                    Some(0)
-                });
-                self.load_metadata()?;
-            }
-            KeyCode::End | KeyCode::Char('G') => {
-                self.selected.select(self.recordings.len().checked_sub(1));
-                self.load_metadata()?;
-            }
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(5),
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
-            _ => {}
-        }
-        Ok(())
     }
 
     fn move_selection(&mut self, delta: isize) -> Result<()> {
@@ -672,7 +542,7 @@ impl RecordingTab {
                         }
                     }
                 } else {
-                    edit_text(&mut value, key);
+                    widgets::edit_text(&mut value, key);
                 }
                 self.modal = Some(Modal::Rename { id, value });
             }
@@ -712,7 +582,7 @@ impl RecordingTab {
                     return Ok(());
                 }
                 if name_focus && key.code != KeyCode::Enter {
-                    edit_text(&mut name, key);
+                    widgets::edit_text(&mut name, key);
                     self.modal = Some(Modal::Source {
                         index,
                         mic,
@@ -782,7 +652,7 @@ impl RecordingTab {
                         }
                     }
                 } else {
-                    edit_text(&mut value, key);
+                    widgets::edit_text(&mut value, key);
                     self.modal = Some(Modal::Import(value));
                 }
             }
@@ -809,9 +679,9 @@ impl RecordingTab {
                 } else if matches!(key.code, KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter) {
                     value_focus = !value_focus;
                 } else if value_focus {
-                    edit_text(&mut value, key);
+                    widgets::edit_text(&mut value, key);
                 } else {
-                    edit_text(&mut name, key);
+                    widgets::edit_text(&mut name, key);
                 }
                 self.modal = Some(Modal::Edit {
                     id,
@@ -822,177 +692,6 @@ impl RecordingTab {
             }
         }
         Ok(())
-    }
-
-    /// Contextual key hints, plus hints pinned to the end of the footer.
-    pub fn hints(&self) -> (Vec<Hint>, Vec<Hint>) {
-        const CANCEL: Hint = ("esc", "cancel");
-        match &self.modal {
-            Some(Modal::Source { name_focus, .. }) => (
-                if *name_focus {
-                    vec![("⏎", "start"), ("tab", "sources"), ("^U", "clear")]
-                } else {
-                    let mut hints = vec![("↑↓", "choose"), ("⏎", "start"), ("tab", "name")];
-                    if self.speech_unavailable.is_none() {
-                        hints.push(("t", "toggle live"));
-                    }
-                    hints.push(("1-3", "quick start"));
-                    hints
-                },
-                vec![CANCEL],
-            ),
-            Some(Modal::Rename { .. }) => (vec![("⏎", "save"), ("^U", "clear")], vec![CANCEL]),
-            Some(Modal::Delete { .. }) => {
-                (vec![("y", "move to Trash"), ("n", "cancel")], vec![CANCEL])
-            }
-            Some(Modal::Import(_)) => (vec![("⏎", "import"), ("^U", "clear")], vec![CANCEL]),
-            Some(Modal::Edit { value_focus, .. }) => (
-                vec![
-                    ("⏎", if *value_focus { "save" } else { "next field" }),
-                    ("tab", "switch field"),
-                    ("^S", "save"),
-                    ("^U", "clear"),
-                ],
-                vec![CANCEL],
-            ),
-            Some(Modal::Quit) => (vec![("y", "stop & quit"), ("n", "keep recording")], vec![]),
-            Some(Modal::Help) => (vec![], vec![("esc", "close")]),
-            Some(Modal::Transcript { .. }) => (
-                vec![
-                    ("c", "copy transcript"),
-                    ("↑↓", "scroll"),
-                    ("PgUp/PgDn", "page"),
-                ],
-                vec![("esc", "close")],
-            ),
-            None => {
-                let mut hints = if self.session.is_some() {
-                    vec![("s", "stop recording")]
-                } else if self.failure.is_some() {
-                    vec![("n", "try again"), ("x", "dismiss error")]
-                } else {
-                    vec![("n", "new recording")]
-                };
-                if !self.recordings.is_empty() {
-                    if self.has_transcript {
-                        hints.push(("t", "view transcript"));
-                    } else if self.speech_unavailable.is_none()
-                        && self.transcription.is_none()
-                        && self
-                            .current()
-                            .is_some_and(|recording| recording.path.is_file())
-                    {
-                        hints.push(("t", "transcribe"));
-                    }
-                    hints.extend([
-                        ("↑↓", "browse"),
-                        ("e", "rename"),
-                        ("d", "delete"),
-                        ("a", "annotate"),
-                    ]);
-                }
-                hints.extend([("r", "refresh library"), ("i", "import")]);
-                (hints, vec![("?", "help"), ("q", "quit")])
-            }
-        }
-    }
-
-    /// Compact status for the header bar.
-    pub fn status(&self) -> Line<'static> {
-        let theme = theme();
-        match &self.capture {
-            Some(Capture {
-                phase: Phase::Recording,
-                elapsed,
-                ..
-            }) => Line::from(vec![
-                Span::styled("● REC ", theme.recording()),
-                Span::styled(clock(elapsed.as_secs_f64()), theme.title()),
-            ]),
-            Some(Capture {
-                phase: Phase::Starting,
-                ..
-            }) => Line::styled("◌ starting…", theme.warning()),
-            Some(Capture {
-                phase: Phase::Stopping,
-                ..
-            }) => Line::styled("■ saving…", theme.warning()),
-            None if self.failure.is_some() => {
-                Line::styled("✗ recording failed", theme.error().bold())
-            }
-            None if self.transcription.is_some() => {
-                Line::styled(self.transcription_status.clone(), theme.warning())
-            }
-            None => {
-                let count = self.recordings.len();
-                Line::styled(format!("{count} {}", plural(count)), theme.muted())
-            }
-        }
-    }
-
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
-        if area.width < 20 || area.height < 6 {
-            return;
-        }
-        let mut body = area;
-        if let Some(capture) = &self.capture {
-            let [banner, _, rest] = Layout::vertical([
-                Constraint::Length(3),
-                Constraint::Length(1),
-                Constraint::Min(0),
-            ])
-            .areas(area);
-            draw_banner(frame, banner, capture);
-            body = rest;
-            if let Some(preview) = &self.live_preview {
-                let [caption, remaining] =
-                    Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(body);
-                frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled("Live transcript · ", theme().accent()),
-                        Span::raw(preview.as_str()),
-                    ]))
-                    .wrap(Wrap { trim: true }),
-                    caption,
-                );
-                body = remaining;
-            }
-        } else if let Some(failure) = &self.failure {
-            let height = failure_height(failure, area.width).min(area.height / 2);
-            let [banner, _, rest] = Layout::vertical([
-                Constraint::Length(height),
-                Constraint::Length(1),
-                Constraint::Min(0),
-            ])
-            .areas(area);
-            draw_failure(frame, banner, failure);
-            body = rest;
-        }
-        if self.recordings.is_empty() {
-            draw_empty(frame, body);
-        } else if body.width >= SPLIT_MIN_WIDTH {
-            let list_width = (body.width * 2 / 5).clamp(34, 56);
-            let [list, details] =
-                Layout::horizontal([Constraint::Length(list_width), Constraint::Min(0)])
-                    .areas(body);
-            self.draw_list(frame, list, 2);
-            self.draw_details(frame, details, Borders::LEFT);
-        } else {
-            let [list, details] =
-                Layout::vertical([Constraint::Percentage(45), Constraint::Min(0)]).areas(body);
-            self.draw_list(frame, list, 0);
-            self.draw_details(frame, details, Borders::TOP);
-        }
-        if let Some(notice) = self
-            .notice
-            .as_ref()
-            .filter(|_| self.footer_notice().is_none())
-        {
-            widgets::toast(frame, area, notice);
-        }
-        if let Some(modal) = &mut self.modal {
-            Self::draw_modal(frame, area, modal, self.speech_unavailable.as_deref());
-        }
     }
 
     fn draw_list(&mut self, frame: &mut Frame, area: Rect, gutter: u16) {
@@ -1321,6 +1020,388 @@ impl RecordingTab {
         clipboard.set_text(transcript_text(segments))?;
         Ok(())
     }
+
+    fn request_quit(&mut self) {
+        if self.session.is_some() {
+            self.modal = Some(Modal::Quit);
+        } else {
+            self.exit = true;
+        }
+    }
+}
+
+impl Feature for RecordingTab {
+    fn title(&self) -> &'static str {
+        "Recording"
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        self.tick_transcription();
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.expired(Instant::now()))
+        {
+            self.notice = None;
+        }
+        let mut messages = vec![];
+        if let Some(session) = &self.session {
+            loop {
+                match session.receiver.try_recv() {
+                    Ok(message) => {
+                        let done = matches!(message, Message::Finished(_));
+                        messages.push(message);
+                        if done {
+                            break;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        messages.push(Message::Finished(Err(
+                            "Recording worker disconnected".into()
+                        )));
+                        break;
+                    }
+                }
+            }
+        }
+        for message in messages {
+            match message {
+                Message::Event(event) => self.capture_event(event),
+                Message::Finished(result) => self.finish(result)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Result<()> {
+        if let Some(modal) = self.modal.take() {
+            self.modal_key(modal, key)?;
+            return Ok(());
+        }
+        // Notices describe the last action; the next one replaces or clears them.
+        self.notice = None;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('x') if self.failure.is_some() => self.failure = None,
+            KeyCode::Char('q') | KeyCode::Esc => self.request_quit(),
+            KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            KeyCode::Char('n') if self.session.is_none() => self.open_source_picker(),
+            KeyCode::Char('s') => self.stop(),
+            KeyCode::Char('t') => {
+                if let Err(error) = self.open_or_transcribe() {
+                    self.notify(
+                        Tone::Error,
+                        format!("Cannot open or start transcription: {error:#}"),
+                    );
+                }
+            }
+            KeyCode::Char('r') => {
+                if self.speech_unavailable.is_some() && self.speech_check.is_none() {
+                    self.speech_check = Some(transcription::check());
+                }
+                match self.refresh(true) {
+                    Ok(()) if self.notice.is_none() => {
+                        let count = self.recordings.len();
+                        self.notify(
+                            Tone::Info,
+                            format!("Library refreshed · {count} {}", plural(count)),
+                        );
+                    }
+                    Ok(()) => {}
+                    Err(error) => self.notify(Tone::Error, format!("{error:#}")),
+                }
+            }
+            KeyCode::Char('i') => self.modal = Some(Modal::Import(String::new())),
+            KeyCode::Char('a') if self.current().is_some() => self.new_metadata(),
+            KeyCode::Char('e') => {
+                if let Some(recording) = self.current() {
+                    self.modal = Some(Modal::Rename {
+                        id: recording.id,
+                        value: recording.name.clone().unwrap_or_default(),
+                    });
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(recording) = self.current() {
+                    if self.is_recording(&recording.path) {
+                        self.notify(Tone::Warning, "Stop recording before deleting this file");
+                    } else {
+                        self.modal = Some(Modal::Delete {
+                            id: recording.id,
+                            path: recording.path.clone(),
+                            name: display_name(recording),
+                        });
+                    }
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1)?,
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1)?,
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.selected.select(if self.recordings.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                });
+                self.load_metadata()?;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.selected.select(self.recordings.len().checked_sub(1));
+                self.load_metadata()?;
+            }
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(5),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn paste(&mut self, text: &str) {
+        let field = match &mut self.modal {
+            Some(Modal::Source {
+                name,
+                name_focus: true,
+                ..
+            }) => name,
+            Some(Modal::Rename { value, .. } | Modal::Import(value)) => value,
+            Some(Modal::Edit {
+                key,
+                value,
+                value_focus,
+                ..
+            }) => {
+                if *value_focus {
+                    value
+                } else {
+                    key
+                }
+            }
+            _ => return,
+        };
+        widgets::paste_line(field, text);
+    }
+
+    fn has_modal(&self) -> bool {
+        self.modal.is_some()
+    }
+
+    fn status(&self) -> Line<'static> {
+        let theme = theme();
+        match &self.capture {
+            Some(Capture {
+                phase: Phase::Recording,
+                elapsed,
+                ..
+            }) => Line::from(vec![
+                Span::styled("● REC ", theme.recording()),
+                Span::styled(clock(elapsed.as_secs_f64()), theme.title()),
+            ]),
+            Some(Capture {
+                phase: Phase::Starting,
+                ..
+            }) => Line::styled("◌ starting…", theme.warning()),
+            Some(Capture {
+                phase: Phase::Stopping,
+                ..
+            }) => Line::styled("■ saving…", theme.warning()),
+            None if self.failure.is_some() => {
+                Line::styled("✗ recording failed", theme.error().bold())
+            }
+            None if self.transcription.is_some() => {
+                Line::styled(self.transcription_status.clone(), theme.warning())
+            }
+            None => {
+                let count = self.recordings.len();
+                Line::styled(format!("{count} {}", plural(count)), theme.muted())
+            }
+        }
+    }
+
+    fn activity(&self) -> Option<Line<'static>> {
+        let theme = theme();
+        if self.capture.is_some() || self.failure.is_some() {
+            Some(self.status())
+        } else if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| !notice.is_toast())
+        {
+            Some(Line::styled("! check Recording", theme.warning()))
+        } else if self.transcription.is_some() {
+            Some(Line::styled("◌ transcribing…", theme.warning()))
+        } else {
+            None
+        }
+    }
+
+    fn footer_notice(&self) -> Option<&Notice> {
+        self.notice.as_ref().filter(|notice| {
+            !notice.is_toast() || matches!(self.modal, Some(Modal::Transcript { .. }))
+        })
+    }
+
+    fn hints(&self) -> (Vec<Hint>, Vec<Hint>) {
+        const CANCEL: Hint = ("esc", "cancel");
+        match &self.modal {
+            Some(Modal::Source { name_focus, .. }) => (
+                if *name_focus {
+                    vec![("⏎", "start"), ("tab", "sources"), ("^U", "clear")]
+                } else {
+                    let mut hints = vec![("↑↓", "choose"), ("⏎", "start"), ("tab", "name")];
+                    if self.speech_unavailable.is_none() {
+                        hints.push(("t", "toggle live"));
+                    }
+                    hints.push(("1-3", "quick start"));
+                    hints
+                },
+                vec![CANCEL],
+            ),
+            Some(Modal::Rename { .. }) => (vec![("⏎", "save"), ("^U", "clear")], vec![CANCEL]),
+            Some(Modal::Delete { .. }) => {
+                (vec![("y", "move to Trash"), ("n", "cancel")], vec![CANCEL])
+            }
+            Some(Modal::Import(_)) => (vec![("⏎", "import"), ("^U", "clear")], vec![CANCEL]),
+            Some(Modal::Edit { value_focus, .. }) => (
+                vec![
+                    ("⏎", if *value_focus { "save" } else { "next field" }),
+                    ("tab", "switch field"),
+                    ("^S", "save"),
+                    ("^U", "clear"),
+                ],
+                vec![CANCEL],
+            ),
+            Some(Modal::Quit) => (vec![("y", "stop & quit"), ("n", "keep recording")], vec![]),
+            Some(Modal::Help) => (vec![], vec![("esc", "close")]),
+            Some(Modal::Transcript { .. }) => (
+                vec![
+                    ("c", "copy transcript"),
+                    ("↑↓", "scroll"),
+                    ("PgUp/PgDn", "page"),
+                ],
+                vec![("esc", "close")],
+            ),
+            None => {
+                let mut hints = if self.session.is_some() {
+                    vec![("s", "stop recording")]
+                } else if self.failure.is_some() {
+                    vec![("n", "try again"), ("x", "dismiss error")]
+                } else {
+                    vec![("n", "new recording")]
+                };
+                if !self.recordings.is_empty() {
+                    if self.has_transcript {
+                        hints.push(("t", "view transcript"));
+                    } else if self.speech_unavailable.is_none()
+                        && self.transcription.is_none()
+                        && self
+                            .current()
+                            .is_some_and(|recording| recording.path.is_file())
+                    {
+                        hints.push(("t", "transcribe"));
+                    }
+                    hints.extend([
+                        ("↑↓", "browse"),
+                        ("e", "rename"),
+                        ("d", "delete"),
+                        ("a", "annotate"),
+                    ]);
+                }
+                hints.extend([("r", "refresh library"), ("i", "import")]);
+                (hints, vec![("?", "help"), ("q", "quit")])
+            }
+        }
+    }
+
+    fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        if area.width < 20 || area.height < 6 {
+            return;
+        }
+        let mut body = area;
+        if let Some(capture) = &self.capture {
+            let [banner, _, rest] = Layout::vertical([
+                Constraint::Length(3),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .areas(area);
+            draw_banner(frame, banner, capture);
+            body = rest;
+            if let Some(preview) = &self.live_preview {
+                let [caption, remaining] =
+                    Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(body);
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled("Live transcript · ", theme().accent()),
+                        Span::raw(preview.as_str()),
+                    ]))
+                    .wrap(Wrap { trim: true }),
+                    caption,
+                );
+                body = remaining;
+            }
+        } else if let Some(failure) = &self.failure {
+            let height = failure_height(failure, area.width).min(area.height / 2);
+            let [banner, _, rest] = Layout::vertical([
+                Constraint::Length(height),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .areas(area);
+            draw_failure(frame, banner, failure);
+            body = rest;
+        }
+        if self.recordings.is_empty() {
+            draw_empty(frame, body);
+        } else if body.width >= SPLIT_MIN_WIDTH {
+            let list_width = (body.width * 2 / 5).clamp(34, 56);
+            let [list, details] =
+                Layout::horizontal([Constraint::Length(list_width), Constraint::Min(0)])
+                    .areas(body);
+            self.draw_list(frame, list, 2);
+            self.draw_details(frame, details, Borders::LEFT);
+        } else {
+            let [list, details] =
+                Layout::vertical([Constraint::Percentage(45), Constraint::Min(0)]).areas(body);
+            self.draw_list(frame, list, 0);
+            self.draw_details(frame, details, Borders::TOP);
+        }
+        if let Some(notice) = self
+            .notice
+            .as_ref()
+            .filter(|_| self.footer_notice().is_none())
+        {
+            widgets::toast(frame, area, notice);
+        }
+        if let Some(modal) = &mut self.modal {
+            Self::draw_modal(frame, area, modal, self.speech_unavailable.as_deref());
+        }
+    }
+
+    fn take_quit_request(&mut self) -> bool {
+        std::mem::take(&mut self.exit)
+    }
+
+    fn quit_state(&self) -> QuitState {
+        if self.session.is_none() {
+            QuitState::Ready
+        } else if self.exit_after_save {
+            QuitState::Finishing
+        } else {
+            QuitState::Confirm
+        }
+    }
+
+    fn confirm_quit(&mut self) {
+        self.modal = Some(Modal::Quit);
+    }
+
+    fn shutdown(&mut self) {
+        if self.session.is_some() {
+            self.exit_after_save = true;
+            self.stop();
+        } else {
+            self.exit = true;
+        }
+    }
 }
 
 fn segment_timestamp(segment: &Segment) -> String {
@@ -1646,23 +1727,6 @@ fn help_lines() -> Vec<Line<'static>> {
         row("Esc", "Close a dialog"),
         row("q  ^C", "Quit (asks first while recording)"),
     ]
-}
-
-fn edit_text(text: &mut String, key: KeyEvent) {
-    match key.code {
-        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
-        KeyCode::Char(ch)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            text.push(ch)
-        }
-        KeyCode::Backspace => {
-            text.pop();
-        }
-        _ => {}
-    }
 }
 
 fn expand_home(value: &str) -> PathBuf {
@@ -2108,16 +2172,16 @@ mod tests {
         tab.request_quit();
         press(&mut tab, KeyCode::Char('y'));
         finish(&mut tab);
-        assert!(tab.should_exit());
+        assert!(tab.take_quit_request());
 
         let (_dir, mut tab) = self::tab();
         tab.session = Some(Session::spawn(|_, _| Ok(())));
         tab.request_quit();
         finish(&mut tab);
         assert!(!tab.has_modal());
-        assert!(!tab.should_exit());
+        assert!(!tab.take_quit_request());
         tab.request_quit();
-        assert!(tab.should_exit());
+        assert!(tab.take_quit_request());
     }
 
     #[test]
@@ -2139,7 +2203,7 @@ mod tests {
             }));
             tab.exit_after_save = true;
             finish(&mut tab);
-            assert!(!tab.should_exit());
+            assert!(!tab.take_quit_request());
             let notice = tab.notice.as_ref().unwrap();
             assert!(notice.text.contains("fixture.wav"), "{}", notice.text);
             if warning {
@@ -2180,7 +2244,7 @@ mod tests {
         // Esc dismisses the failure first instead of quitting.
         press(&mut tab, KeyCode::Esc);
         assert!(tab.failure.is_none());
-        assert!(!tab.should_exit());
+        assert!(!tab.take_quit_request());
         assert!(!snapshot(&mut tab, 100, 24).contains("RECORDING FAILED"));
         // Starting a new recording also replaces the failure.
         tab.failure = Some(Failure {
