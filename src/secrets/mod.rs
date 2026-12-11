@@ -15,9 +15,15 @@ pub mod tags;
 
 pub use commands::run;
 pub use process::{Cancelled, Control};
+pub use restore::resolve as resolve_destination;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use provider::{Item, Kind, Provider};
+use std::{
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 /// Items with a `store/` tag that match every filter, sorted by title.
 pub fn discover(provider: &dyn Provider, filters: &[String]) -> Result<Vec<Item>> {
@@ -32,7 +38,7 @@ pub fn open(connection: &config::Connection, control: Control) -> Result<Box<dyn
     (definition(connection)?.open)(&connection.settings, control)
 }
 
-fn definition(connection: &config::Connection) -> Result<&'static provider::Definition> {
+pub(crate) fn definition(connection: &config::Connection) -> Result<&'static provider::Definition> {
     provider::lookup(&connection.provider).with_context(|| {
         format!(
             "Unknown provider {:?}; available: {}",
@@ -40,6 +46,36 @@ fn definition(connection: &config::Connection) -> Result<&'static provider::Defi
             provider::names()
         )
     })
+}
+
+/// Hand a link to the system, which opens it in an app or a browser.
+pub fn open_link(link: &str, control: &Control) -> Result<()> {
+    let (program, args): (_, &[&str]) = if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else if cfg!(windows) {
+        ("rundll32", &["url.dll,FileProtocolHandler"])
+    } else {
+        ("xdg-open", &[])
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .arg(link)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Cannot open the link with {program}"))?;
+    // Some systems keep the opener running for as long as the browser it
+    // started, so stop watching after it has had time to report a failure.
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) && !control.is_cancelled() {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "{program} could not open the link");
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 /// Describe where a connection points, for messages.

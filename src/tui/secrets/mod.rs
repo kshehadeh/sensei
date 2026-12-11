@@ -1,0 +1,1167 @@
+//! The Secrets tab: browse a vault and retrieve what it holds.
+
+mod job;
+mod view;
+
+use super::{
+    feature::Feature,
+    theme::theme,
+    widgets::{self, Hint, Notice, Tone, display_path, field, heading, printable, truncate, width},
+};
+use crate::secrets::{
+    self, Cancelled, Control,
+    config::{self, Config, Connection},
+    host, labels,
+    provider::{Detail, Field, Item, Provider},
+    pull::{self, Content},
+    resolve_destination, source, type_label,
+};
+use anyhow::Result;
+use chrono::{DateTime, Local, Utc};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use job::Job;
+pub(super) use job::WORKER_NAME;
+use ratatui::{
+    prelude::*,
+    widgets::{
+        Block, BorderType, HighlightSpacing, List, ListItem, ListState, Padding, Paragraph, Wrap,
+    },
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+use view::{Grouping, Row, Sort, View};
+use zeroize::Zeroizing;
+
+const SPLIT_MIN_WIDTH: u16 = 84;
+const LABEL_WIDTH: usize = 11;
+
+type OpenVault = Arc<dyn Fn(Control) -> Result<Box<dyn Provider>> + Send + Sync>;
+
+/// The vault the tab shows. It is opened again for each operation.
+#[derive(Clone)]
+struct Vault {
+    /// The provider's name, such as "1Password".
+    provider: &'static str,
+    location: String,
+    open: OpenVault,
+}
+
+/// Finds the vault for a connection, or nothing when none is set up.
+type Connect = fn(Option<&str>) -> Result<Option<(Vault, View)>>;
+
+enum State {
+    /// The tab has not been opened yet, so the vault has not been contacted.
+    Idle,
+    NotSetUp,
+    /// Nothing could be loaded.
+    Failed(String),
+    Ready,
+}
+
+enum Modal {
+    Help,
+    Group(usize),
+    Sort {
+        index: usize,
+        descending: bool,
+    },
+    Field {
+        detail: Detail,
+        index: usize,
+    },
+    Destination {
+        detail: Detail,
+        content: Content,
+        default: String,
+        value: String,
+    },
+    Text {
+        title: String,
+        text: Zeroizing<String>,
+        /// Whether the content was not text and is shown only approximately.
+        lossy: bool,
+        scroll: u16,
+    },
+}
+
+/// What a finished operation produced.
+enum Done {
+    Items(Vec<Item>),
+    Detail(Detail),
+    Text {
+        title: String,
+        data: Zeroizing<Vec<u8>>,
+    },
+    Saved(PathBuf),
+    Opened,
+}
+
+struct Running {
+    label: &'static str,
+    job: Job<Done>,
+}
+
+pub struct SecretsTab {
+    /// Connection to use instead of the default.
+    connection: Option<String>,
+    connect: Connect,
+    save_view: fn(View) -> Result<()>,
+    vault: Option<Vault>,
+    state: State,
+    items: Vec<Item>,
+    view: View,
+    filter: String,
+    /// Whether keys go to the filter field.
+    filtering: bool,
+    rows: Vec<Row>,
+    selected: ListState,
+    scroll: u16,
+    modal: Option<Modal>,
+    running: Option<Running>,
+    notice: Option<Notice>,
+    quit: bool,
+    clipboard: Option<arboard::Clipboard>,
+}
+
+fn connect(id: Option<&str>) -> Result<Option<(Vault, View)>> {
+    let config = Config::load(&config::path()?)?;
+    if config.connections.is_empty() {
+        return Ok(None);
+    }
+    let (id, connection): (&str, &Connection) = config.select(id)?;
+    let provider = secrets::definition(connection)?.display_name;
+    let mut location = secrets::describe(connection);
+    if config.connections.len() > 1 {
+        location = format!("{id}: {location}");
+    }
+    let connection = connection.clone();
+    let vault = Vault {
+        provider,
+        location: printable(&location),
+        open: Arc::new(move |control| secrets::open(&connection, control)),
+    };
+    Ok(Some((vault, View::from(&config.tui_view))))
+}
+
+fn save_view(view: View) -> Result<()> {
+    // Read again so that changes made by commands in the meantime are kept.
+    let path = config::path()?;
+    let mut config = Config::load(&path)?;
+    config.tui_view = view.into();
+    config.save(&path)
+}
+
+impl SecretsTab {
+    pub fn new(connection: Option<String>) -> Self {
+        Self {
+            connection,
+            connect,
+            save_view,
+            vault: None,
+            state: State::Idle,
+            items: vec![],
+            view: View::default(),
+            filter: String::new(),
+            filtering: false,
+            rows: vec![],
+            selected: ListState::default(),
+            scroll: 0,
+            modal: None,
+            running: None,
+            notice: None,
+            quit: false,
+            clipboard: None,
+        }
+    }
+
+    fn notify(&mut self, tone: Tone, text: impl Into<String>) {
+        self.notice = Some(Notice::new(tone, text));
+    }
+
+    fn current(&self) -> Option<&Item> {
+        match self.rows.get(self.selected.selected()?)? {
+            Row::Item { index, .. } => self.items.get(*index),
+            Row::Group { .. } => None,
+        }
+    }
+
+    /// Read the settings and the vault's items again.
+    fn load(&mut self) {
+        match (self.connect)(self.connection.as_deref()) {
+            Ok(Some((vault, view))) => {
+                self.vault = Some(vault);
+                if !matches!(self.state, State::Ready) {
+                    self.view = view;
+                    self.state = State::Idle;
+                }
+                self.run("loading items", |vault, _| {
+                    secrets::discover(vault, &[]).map(Done::Items)
+                });
+            }
+            Ok(None) => self.state = State::NotSetUp,
+            Err(error) => self.fail(&error),
+        }
+    }
+
+    fn fail(&mut self, error: &anyhow::Error) {
+        if matches!(self.state, State::Ready) {
+            self.notify(Tone::Error, format!("{error:#}"));
+        } else {
+            self.state = State::Failed(format!("{error:#}"));
+        }
+    }
+
+    /// Start an operation unless one is already running.
+    fn run(
+        &mut self,
+        label: &'static str,
+        work: impl FnOnce(&dyn Provider, &Control) -> Result<Done> + Send + 'static,
+    ) {
+        if let Some(running) = &self.running {
+            let busy = format!("Still {} · esc to cancel", running.label);
+            return self.notify(Tone::Info, busy);
+        }
+        let Some(vault) = &self.vault else {
+            return;
+        };
+        let open = vault.open.clone();
+        let job = Job::start(move |control| work(open(control.clone())?.as_ref(), control));
+        self.running = Some(Running { label, job });
+    }
+
+    fn finish(&mut self, result: Result<Done>) {
+        // A result that needs an answer takes over from typing a filter.
+        match result {
+            Ok(Done::Items(items)) => {
+                let first = !matches!(self.state, State::Ready);
+                self.state = State::Ready;
+                let selected = self.selection();
+                self.items = items;
+                self.arrange(selected);
+                if !first {
+                    self.notify(Tone::Success, "Items refreshed");
+                }
+            }
+            Ok(Done::Detail(detail)) => self.pull_detail(detail),
+            Ok(Done::Text { title, data }) => {
+                let text = std::str::from_utf8(&data);
+                let lossy = text.is_err();
+                let text = match text {
+                    Ok(text) => text.into(),
+                    Err(_) => String::from_utf8_lossy(&data).into_owned(),
+                };
+                self.filtering = false;
+                self.modal = Some(Modal::Text {
+                    title,
+                    text: Zeroizing::new(text),
+                    lossy,
+                    scroll: 0,
+                });
+            }
+            Ok(Done::Saved(path)) => {
+                self.notify(Tone::Success, format!("Saved to {}", display_path(&path)));
+            }
+            Ok(Done::Opened) => self.notify(Tone::Success, "Opened the item"),
+            Err(error) if error.is::<Cancelled>() => {
+                if matches!(self.state, State::Ready) {
+                    self.notify(Tone::Info, "Canceled");
+                } else {
+                    self.state = State::Failed("Canceled before the items were loaded.".into());
+                }
+            }
+            Err(error) => self.fail(&error),
+        }
+    }
+
+    /// Continue a pull once the item's metadata is known.
+    fn pull_detail(&mut self, detail: Detail) {
+        match pull::content(&detail, false) {
+            Ok(Content::Text) => self.read(detail, None),
+            Ok(Content::Field) if detail.fields.is_empty() => {
+                self.notify(Tone::Warning, "This item has no fields to read");
+            }
+            Ok(Content::Field) => {
+                self.filtering = false;
+                self.modal = Some(Modal::Field { detail, index: 0 });
+            }
+            Ok(content @ (Content::File(_) | Content::Folder(_))) => {
+                let (Content::File(name) | Content::Folder(name)) = &content else {
+                    return;
+                };
+                self.filtering = false;
+                self.modal = Some(Modal::Destination {
+                    default: name.clone(),
+                    value: String::new(),
+                    detail,
+                    content,
+                });
+            }
+            Err(error) => self.fail(&error),
+        }
+    }
+
+    fn read(&mut self, detail: Detail, field: Option<Field>) {
+        let title = match &field {
+            Some(field) => format!("{} · {}", detail.item.title, pull::field_name(field)),
+            None => detail.item.title.clone(),
+        };
+        self.run("reading the item", move |vault, _| {
+            let data = pull::read(vault, &detail, field.as_ref())?;
+            Ok(Done::Text { title, data })
+        });
+    }
+
+    fn selection(&self) -> Option<(String, String)> {
+        match self.rows.get(self.selected.selected()?)? {
+            Row::Item { index, group } => Some((self.items.get(*index)?.id.clone(), group.clone())),
+            Row::Group { .. } => None,
+        }
+    }
+
+    /// Lay out the list again, keeping `selected` (an item and its group), or
+    /// the same item in another group, or else choosing the first item.
+    fn arrange(&mut self, selected: Option<(String, String)>) {
+        self.rows = view::rows(&self.items, &self.filter, self.view);
+        let find = |wanted: &dyn Fn(&str, &str) -> bool| {
+            self.rows.iter().position(|row| match row {
+                Row::Item { index, group } => wanted(&self.items[*index].id, group),
+                Row::Group { .. } => false,
+            })
+        };
+        let index = selected
+            .as_ref()
+            .and_then(|(id, group)| {
+                find(&|known, in_group| known == id && in_group == group)
+                    .or_else(|| find(&|known, _| known == id))
+            })
+            .or_else(|| find(&|_, _| true));
+        self.selected = ListState::default().with_selected(index);
+        self.scroll = 0;
+    }
+
+    /// Move by items, skipping group titles.
+    fn step(&mut self, delta: isize) {
+        let positions: Vec<usize> = (0..self.rows.len())
+            .filter(|index| matches!(self.rows[*index], Row::Item { .. }))
+            .collect();
+        let Some(last) = positions.len().checked_sub(1) else {
+            return;
+        };
+        let current = self
+            .selected
+            .selected()
+            .and_then(|selected| positions.iter().position(|index| *index == selected))
+            .unwrap_or(0);
+        let next = current.saturating_add_signed(delta).min(last);
+        self.selected.select(Some(positions[next]));
+        if next == 0 {
+            // Show the first group's title too.
+            *self.selected.offset_mut() = 0;
+        }
+        self.scroll = 0;
+    }
+
+    fn set_filter(&mut self, change: impl FnOnce(&mut String)) {
+        let before = self.filter.clone();
+        change(&mut self.filter);
+        if self.filter != before {
+            let selected = self.selection();
+            self.arrange(selected);
+        }
+    }
+
+    fn set_view(&mut self, view: View) {
+        let selected = self.selection();
+        self.view = view;
+        self.arrange(selected);
+        if let Err(error) = (self.save_view)(view) {
+            self.notify(Tone::Warning, format!("View not saved: {error:#}"));
+        }
+    }
+
+    fn filter_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.filtering = false;
+                self.set_filter(String::clear);
+            }
+            KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab => self.filtering = false,
+            KeyCode::Up => self.step(-1),
+            KeyCode::Down => self.step(1),
+            _ => self.set_filter(|filter| widgets::edit_text(filter, key)),
+        }
+    }
+
+    fn pull(&mut self) {
+        if let Some(id) = self.current().map(|item| item.id.clone()) {
+            self.run("reading the item", move |vault, _| {
+                vault.get_item(&id).map(Done::Detail)
+            });
+        }
+    }
+
+    fn open_item(&mut self) {
+        if let Some(id) = self.current().map(|item| item.id.clone()) {
+            self.run("opening the item", move |vault, control| {
+                secrets::open_link(&vault.item_link(&id)?, control)?;
+                Ok(Done::Opened)
+            });
+        }
+    }
+
+    fn modal_key(&mut self, modal: Modal, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            return;
+        }
+        let up = matches!(key.code, KeyCode::Up | KeyCode::Char('k'));
+        let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
+        let turn = |index: usize, count: usize| {
+            if up {
+                (index + count - 1) % count
+            } else if down {
+                (index + 1) % count
+            } else {
+                index
+            }
+        };
+        match modal {
+            Modal::Help => {}
+            Modal::Group(index) => {
+                if key.code == KeyCode::Enter {
+                    let grouping = Grouping::ALL[index].0;
+                    return self.set_view(View {
+                        grouping,
+                        ..self.view
+                    });
+                }
+                self.modal = Some(Modal::Group(turn(index, Grouping::ALL.len())));
+            }
+            Modal::Sort { index, descending } => {
+                if key.code == KeyCode::Enter {
+                    let sort = Sort::ALL[index].0;
+                    return self.set_view(View {
+                        sort,
+                        descending,
+                        ..self.view
+                    });
+                }
+                let flip = matches!(
+                    key.code,
+                    KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                );
+                self.modal = Some(Modal::Sort {
+                    index: turn(index, Sort::ALL.len()),
+                    descending: descending != flip,
+                });
+            }
+            Modal::Field { detail, index } => {
+                if key.code == KeyCode::Enter {
+                    let field = detail.fields[index].clone();
+                    return self.read(detail, Some(field));
+                }
+                let index = turn(index, detail.fields.len());
+                self.modal = Some(Modal::Field { detail, index });
+            }
+            Modal::Destination {
+                detail,
+                content,
+                default,
+                mut value,
+            } => {
+                if key.code == KeyCode::Enter {
+                    let to = match value.trim() {
+                        "" => Path::new(&default),
+                        to => Path::new(to),
+                    };
+                    match resolve_destination(to, &default) {
+                        Ok(destination) => {
+                            return self.run("saving the item", move |vault, control| {
+                                pull::save(vault, &detail, &content, &destination, control)?;
+                                Ok(Done::Saved(destination))
+                            });
+                        }
+                        Err(error) => self.notify(Tone::Error, format!("{error:#}")),
+                    }
+                } else {
+                    self.notice = None;
+                    widgets::edit_text(&mut value, key);
+                }
+                self.modal = Some(Modal::Destination {
+                    detail,
+                    content,
+                    default,
+                    value,
+                });
+            }
+            Modal::Text {
+                title,
+                text,
+                lossy,
+                mut scroll,
+            } => {
+                match key.code {
+                    _ if down => scroll = scroll.saturating_add(1),
+                    _ if up => scroll = scroll.saturating_sub(1),
+                    KeyCode::PageDown => scroll = scroll.saturating_add(8),
+                    KeyCode::PageUp => scroll = scroll.saturating_sub(8),
+                    KeyCode::Home => scroll = 0,
+                    KeyCode::End => scroll = u16::MAX,
+                    KeyCode::Char('c') if key.modifiers == KeyModifiers::NONE => {
+                        if lossy {
+                            self.notify(Tone::Warning, "This content is not text, so it cannot be copied. Use `sensei secrets pull --to` instead");
+                        } else {
+                            match copy(&mut self.clipboard, &text) {
+                                Ok(()) => self.notify(Tone::Success, "Copied to clipboard"),
+                                Err(error) => {
+                                    self.notify(Tone::Error, format!("Cannot copy: {error}"));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.modal = Some(Modal::Text {
+                    title,
+                    text,
+                    lossy,
+                    scroll,
+                });
+            }
+        }
+    }
+
+    fn draw_list(&mut self, frame: &mut Frame, area: Rect) {
+        let theme = theme();
+        let [head, second, list] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Min(0),
+        ])
+        .areas(area);
+        frame.render_widget(Paragraph::new(heading("Secrets", None)), head);
+        let is_item = |row: &&Row| matches!(row, Row::Item { .. });
+        let count = self.rows.iter().filter(is_item).count();
+        let position = self.selected.selected().map_or(0, |selected| {
+            self.rows.iter().take(selected + 1).filter(is_item).count()
+        });
+        frame.render_widget(
+            Paragraph::new(format!("{position} of {count}"))
+                .style(theme.muted())
+                .alignment(Alignment::Right),
+            head,
+        );
+        if self.filtering || !self.filter.is_empty() {
+            let columns = usize::from(second.width.saturating_sub(3));
+            let shown = widgets::tail(&self.filter, columns);
+            let cursor = second.x + 2 + width(&shown) as u16;
+            let text = if self.filter.is_empty() {
+                Span::styled("text or tag:project", theme.muted())
+            } else {
+                Span::raw(shown)
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![Span::styled("/ ", theme.key()), text])),
+                second,
+            );
+            if self.filtering && second.width > 2 {
+                frame.set_cursor_position(Position::new(cursor, second.y));
+            }
+        } else {
+            frame.render_widget(
+                Paragraph::new(self.view.summary()).style(theme.muted()),
+                second,
+            );
+        }
+        if count == 0 {
+            frame.render_widget(
+                Paragraph::new("Nothing matches the filter.").style(theme.muted()),
+                list,
+            );
+            return;
+        }
+        let columns = usize::from(list.width);
+        let selected = self.selected.selected();
+        let rows: Vec<ListItem> = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(position, row)| match row {
+                Row::Group { title, count } => {
+                    let mut lines = vec![group_line(title, *count, columns)];
+                    if position > 0 {
+                        lines.insert(0, Line::default());
+                    }
+                    ListItem::new(lines)
+                }
+                Row::Item { index, .. } => {
+                    item_row(&self.items[*index], Some(position) == selected, columns)
+                }
+            })
+            .collect();
+        frame.render_stateful_widget(
+            List::new(rows).highlight_spacing(HighlightSpacing::Never),
+            list,
+            &mut self.selected,
+        );
+    }
+
+    fn draw_details(&mut self, frame: &mut Frame, area: Rect, beside: bool) {
+        let inner = widgets::detail_pane(frame, area, beside);
+        let Some(item) = self.current() else {
+            frame.render_widget(
+                Paragraph::new("Select an item to see its details.").style(theme().muted()),
+                inner,
+            );
+            return;
+        };
+        let location = self.vault.as_ref().map_or("", |vault| &vault.location);
+        let lines = detail_lines(item, location, usize::from(inner.width));
+        widgets::scroll_lines(frame, area, inner, lines, &mut self.scroll);
+    }
+
+    /// What to show in place of the list when there are no items.
+    fn draw_message(&self, frame: &mut Frame, area: Rect) {
+        let theme = theme();
+        let action = |key: &'static str, label: &'static str| {
+            Line::from(vec![
+                Span::styled(format!("{key:<4}"), theme.key()),
+                Span::raw(label),
+            ])
+        };
+        let provider = self
+            .vault
+            .as_ref()
+            .map_or("the vault", |vault| vault.provider);
+        let lines = match &self.state {
+            State::NotSetUp => vec![
+                Line::styled("Secrets are not set up", theme.title()),
+                Line::default(),
+                Line::styled(
+                    "Choose a vault by running this in a terminal:",
+                    theme.muted(),
+                ),
+                Line::raw("sensei secrets setup"),
+                Line::default(),
+                action("r", "Check again"),
+            ],
+            State::Failed(message) => vec![
+                Line::styled("✗ Cannot load secrets", theme.error().bold()),
+                Line::default(),
+                Line::raw(printable(message)),
+                Line::default(),
+                action("r", "Try again"),
+            ],
+            State::Idle => vec![Line::styled(
+                format!("◌ Loading items from {provider}…"),
+                theme.muted(),
+            )],
+            State::Ready => vec![
+                Line::styled("No secrets yet", theme.title()),
+                Line::default(),
+                Line::styled(
+                    "Items with a store/ tag appear here. Add one with:",
+                    theme.muted(),
+                ),
+                Line::raw("sensei secrets keep PATH --name NAME"),
+                Line::default(),
+                action("r", "Refresh"),
+            ],
+        };
+        let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let columns = area.width.min(64);
+        let height = text.line_count(columns) as u16;
+        frame.render_widget(text, widgets::centered(area, columns, height));
+    }
+
+    fn draw_modal(&mut self, frame: &mut Frame, area: Rect) {
+        let theme = theme();
+        let choices = |names: &[String], selected: usize| -> Vec<Line<'static>> {
+            names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    let name = printable(name);
+                    if index == selected {
+                        Line::from(vec![
+                            Span::styled("● ", theme.accent()),
+                            Span::styled(name, theme.selected()),
+                        ])
+                    } else {
+                        Line::from(vec![Span::styled("○ ", theme.muted()), Span::raw(name)])
+                    }
+                })
+                .collect()
+        };
+        match &mut self.modal {
+            None => {}
+            Some(Modal::Help) => {
+                let lines = help_lines();
+                let size = (64, lines.len() as u16 + 3);
+                let inner = widgets::dialog(frame, area, "Keyboard shortcuts", size, None);
+                frame.render_widget(Paragraph::new(lines), inner);
+            }
+            Some(Modal::Group(index)) => {
+                let inner = widgets::dialog(frame, area, "View", (40, 7), None);
+                let names = Grouping::ALL.map(|(_, name)| name.to_string());
+                frame.render_widget(Paragraph::new(choices(&names, *index)), inner);
+            }
+            Some(Modal::Sort { index, descending }) => {
+                let inner = widgets::dialog(frame, area, "Sort", (40, 10), None);
+                let names = Sort::ALL.map(|(_, name)| name.to_string());
+                let mut lines = choices(&names, *index);
+                lines.push(Line::default());
+                lines.push(field(
+                    "Order",
+                    LABEL_WIDTH,
+                    vec![Span::raw(if *descending {
+                        "↓ Descending"
+                    } else {
+                        "↑ Ascending"
+                    })],
+                ));
+                frame.render_widget(Paragraph::new(lines), inner);
+            }
+            Some(Modal::Field { detail, index }) => {
+                let names = pull::field_names(detail);
+                let height = (names.len() as u16).saturating_add(6).min(area.height);
+                let inner = widgets::dialog(frame, area, "Choose a field", (60, height), None);
+                let [title, _, list] = Layout::vertical([
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                ])
+                .areas(inner);
+                let name = truncate(&printable(&detail.item.title), usize::from(title.width));
+                frame.render_widget(Paragraph::new(name).style(theme.muted()), title);
+                let mut state = ListState::default().with_selected(Some(*index));
+                frame.render_stateful_widget(List::new(choices(&names, *index)), list, &mut state);
+            }
+            Some(Modal::Destination {
+                content,
+                default,
+                value,
+                ..
+            }) => {
+                let (title, kind) = match content {
+                    Content::Folder(_) => ("Save folder", "folder"),
+                    _ => ("Save file", "file"),
+                };
+                let inner = widgets::dialog(frame, area, title, (68, 11), None);
+                let [intro, _, input] = Layout::vertical([
+                    Constraint::Length(2),
+                    Constraint::Length(1),
+                    Constraint::Length(4),
+                ])
+                .areas(inner);
+                let here = std::env::current_dir()
+                    .map(|path| display_path(&path))
+                    .unwrap_or_else(|_| "the current folder".into());
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        Line::raw(format!("An existing folder receives the {kind} inside it.")),
+                        Line::raw(widgets::truncate_start(
+                            &format!("Relative to {here}"),
+                            usize::from(intro.width),
+                        )),
+                    ])
+                    .style(theme.muted()),
+                    intro,
+                );
+                widgets::input(frame, input, "Save to", value, default, true);
+            }
+            Some(Modal::Text {
+                title,
+                text,
+                lossy,
+                scroll,
+            }) => {
+                let title = truncate(&printable(title), 60);
+                let mut lines: Vec<Line> = text
+                    .split('\n')
+                    .map(|line| Line::raw(printable(&line.replace('\t', "    "))))
+                    .collect();
+                if *lossy {
+                    let warning = "! This is not text; some characters cannot be shown.";
+                    lines.insert(0, Line::styled(warning, theme.warning()));
+                } else if text.is_empty() {
+                    lines = vec![Line::styled("This is empty.", theme.muted())];
+                }
+                // Fit the text, allowing for the border and padding around it.
+                let columns = area.width.min(96);
+                let rows = Paragraph::new(lines.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(columns.saturating_sub(6).max(1));
+                let height = rows
+                    .saturating_add(4)
+                    .clamp(7, usize::from(area.height).max(7));
+                let size = (columns, height as u16);
+                let inner = widgets::dialog(frame, area, &title, size, None);
+                widgets::scroll_lines(frame, inner, inner, lines, scroll);
+            }
+        }
+    }
+}
+
+impl Feature for SecretsTab {
+    fn title(&self) -> &'static str {
+        "Secrets"
+    }
+
+    fn activate(&mut self) {
+        if matches!(self.state, State::Idle) && self.running.is_none() {
+            self.load();
+        }
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.expired(Instant::now()))
+        {
+            self.notice = None;
+        }
+        if let Some(result) = self.running.as_ref().and_then(|run| run.job.result()) {
+            self.running = None;
+            self.finish(result);
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Result<()> {
+        if let Some(modal) = self.modal.take() {
+            self.modal_key(modal, key);
+            return Ok(());
+        }
+        self.notice = None;
+        if self.filtering {
+            self.filter_key(key);
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(running) = &self.running {
+                    running.job.cancel();
+                } else if !self.filter.is_empty() {
+                    self.set_filter(String::clear);
+                } else {
+                    self.quit = true;
+                }
+            }
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            KeyCode::Char('r') => self.load(),
+            KeyCode::Char('/') if !self.items.is_empty() => self.filtering = true,
+            KeyCode::Char('v') if !self.items.is_empty() => {
+                let current = Grouping::ALL
+                    .iter()
+                    .position(|(grouping, _)| *grouping == self.view.grouping);
+                self.modal = Some(Modal::Group(current.unwrap_or(0)));
+            }
+            KeyCode::Char('s') if !self.items.is_empty() => {
+                let current = Sort::ALL
+                    .iter()
+                    .position(|(sort, _)| *sort == self.view.sort);
+                self.modal = Some(Modal::Sort {
+                    index: current.unwrap_or(0),
+                    descending: self.view.descending,
+                });
+            }
+            KeyCode::Enter => self.pull(),
+            KeyCode::Char('o') => self.open_item(),
+            KeyCode::Down | KeyCode::Char('j') => self.step(1),
+            KeyCode::Up | KeyCode::Char('k') => self.step(-1),
+            KeyCode::Home | KeyCode::Char('g') => self.step(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => self.step(isize::MAX),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(5),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn paste(&mut self, text: &str) {
+        match &mut self.modal {
+            Some(Modal::Destination { value, .. }) => widgets::paste_line(value, text),
+            None if self.filtering => {
+                self.set_filter(|filter| widgets::paste_line(filter, text));
+            }
+            _ => {}
+        }
+    }
+
+    fn has_modal(&self) -> bool {
+        self.modal.is_some() || self.filtering
+    }
+
+    fn status(&self) -> Line<'static> {
+        let theme = theme();
+        if let Some(running) = &self.running {
+            let text = match &self.vault {
+                Some(vault) if running.job.is_waiting() => {
+                    format!("◌ waiting for {}", vault.provider)
+                }
+                _ => format!("◌ {}…", running.label),
+            };
+            return Line::styled(text, theme.warning());
+        }
+        match &self.state {
+            State::Idle => Line::default(),
+            State::NotSetUp => Line::styled("not set up", theme.muted()),
+            State::Failed(_) => Line::styled("✗ not loaded", theme.error().bold()),
+            State::Ready => {
+                let count = self.items.len();
+                let noun = if count == 1 { "item" } else { "items" };
+                Line::styled(format!("{count} {noun}"), theme.muted())
+            }
+        }
+    }
+
+    fn activity(&self) -> Option<Line<'static>> {
+        self.running
+            .as_ref()
+            .filter(|running| running.job.is_waiting())
+            .map(|_| self.status())
+    }
+
+    fn footer_notice(&self) -> Option<&Notice> {
+        self.notice
+            .as_ref()
+            .filter(|notice| !notice.is_toast() || self.modal.is_some())
+    }
+
+    fn hints(&self) -> (Vec<Hint>, Vec<Hint>) {
+        const CANCEL: Hint = ("esc", "cancel");
+        match &self.modal {
+            Some(Modal::Help) => return (vec![], vec![("esc", "close")]),
+            Some(Modal::Group(_)) => return (vec![("↑↓", "choose"), ("⏎", "apply")], vec![CANCEL]),
+            Some(Modal::Sort { .. }) => {
+                return (
+                    vec![("↑↓", "choose"), ("space", "reverse"), ("⏎", "apply")],
+                    vec![CANCEL],
+                );
+            }
+            Some(Modal::Field { .. }) => {
+                return (vec![("↑↓", "choose"), ("⏎", "show")], vec![CANCEL]);
+            }
+            Some(Modal::Destination { .. }) => {
+                return (vec![("⏎", "save"), ("^U", "clear")], vec![CANCEL]);
+            }
+            Some(Modal::Text { .. }) => {
+                return (
+                    vec![("c", "copy"), ("↑↓", "scroll"), ("PgUp/PgDn", "page")],
+                    vec![("esc", "close")],
+                );
+            }
+            None => {}
+        }
+        if self.filtering {
+            return (
+                vec![("⏎", "keep filter"), ("↑↓", "browse"), ("^U", "clear")],
+                vec![("esc", "clear & close")],
+            );
+        }
+        let mut hints = vec![];
+        if self.running.is_some() {
+            hints.push(CANCEL);
+        }
+        if self.current().is_some() {
+            hints.extend([("⏎", "pull"), ("↑↓", "browse")]);
+        }
+        if !self.items.is_empty() {
+            hints.push(("/", "filter"));
+        }
+        if self.current().is_some() {
+            hints.push(("o", "open"));
+        }
+        if !self.items.is_empty() {
+            hints.extend([("v", "view"), ("s", "sort")]);
+        }
+        hints.push(("r", "refresh"));
+        (hints, vec![("?", "help"), ("q", "quit")])
+    }
+
+    fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        if area.width < 20 || area.height < 6 {
+            return;
+        }
+        let mut body = area;
+        if let (Some(running), Some(vault)) = (&self.running, &self.vault) {
+            if running.job.is_waiting() {
+                let [banner, _, rest] = Layout::vertical([
+                    Constraint::Length(4),
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                ])
+                .areas(area);
+                draw_waiting(frame, banner, vault.provider);
+                body = rest;
+            }
+        }
+        if self.items.is_empty() {
+            self.draw_message(frame, body);
+        } else if body.width >= SPLIT_MIN_WIDTH {
+            let list_width = (body.width * 2 / 5).clamp(34, 56);
+            let [list, details] =
+                Layout::horizontal([Constraint::Length(list_width), Constraint::Min(0)])
+                    .areas(body);
+            let list = Rect {
+                width: list.width - 2,
+                ..list
+            };
+            self.draw_list(frame, list);
+            self.draw_details(frame, details, true);
+        } else {
+            let [list, details] =
+                Layout::vertical([Constraint::Percentage(50), Constraint::Min(0)]).areas(body);
+            self.draw_list(frame, list);
+            self.draw_details(frame, details, false);
+        }
+        if let Some(notice) = self
+            .notice
+            .as_ref()
+            .filter(|_| self.footer_notice().is_none())
+        {
+            widgets::toast(frame, area, notice);
+        }
+        self.draw_modal(frame, area);
+    }
+
+    fn take_quit_request(&mut self) -> bool {
+        std::mem::take(&mut self.quit)
+    }
+}
+
+/// Copy a secret, asking clipboard history tools not to keep it.
+fn copy(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> Result<()> {
+    // On Linux the clipboard handle must stay alive to serve paste requests.
+    let clipboard = match clipboard {
+        Some(clipboard) => clipboard,
+        None => clipboard.insert(arboard::Clipboard::new()?),
+    };
+    let set = clipboard.set();
+    #[cfg(target_os = "macos")]
+    let set = arboard::SetExtApple::exclude_from_history(set);
+    #[cfg(windows)]
+    let set = arboard::SetExtWindows::exclude_from_monitoring(set);
+    set.text(text)?;
+    Ok(())
+}
+
+fn item_row(item: &Item, active: bool, columns: usize) -> ListItem<'static> {
+    let theme = theme();
+    let kind = truncate(&printable(&type_label(item)), 16);
+    let name = truncate(
+        &printable(&item.title),
+        columns.saturating_sub(2 + width(&kind) + 2),
+    );
+    let fill = columns.saturating_sub(2 + width(&name) + width(&kind));
+    ListItem::new(Line::from(vec![
+        widgets::selection_bar(active),
+        if active {
+            Span::styled(name, theme.selected())
+        } else {
+            Span::raw(name)
+        },
+        Span::raw(" ".repeat(fill)),
+        Span::styled(kind, if active { Style::new() } else { theme.muted() }),
+    ]))
+}
+
+fn group_line(title: &str, count: usize, columns: usize) -> Line<'static> {
+    let theme = theme();
+    let count = count.to_string();
+    let title = truncate(&printable(title), columns.saturating_sub(width(&count) + 2));
+    Line::from(vec![
+        Span::styled(title, theme.accent().bold()),
+        Span::raw("  "),
+        Span::styled(count, theme.muted()),
+    ])
+}
+
+fn detail_lines(item: &Item, location: &str, columns: usize) -> Vec<Line<'static>> {
+    let theme = theme();
+    let date = |date: Option<DateTime<Utc>>| {
+        date.map(|date| {
+            date.with_timezone(&Local)
+                .format("%a %b %-d %Y, %H:%M")
+                .to_string()
+        })
+    };
+    let row = |label, value: Option<String>| {
+        let value = value.filter(|value| !value.is_empty());
+        field(
+            label,
+            LABEL_WIDTH,
+            vec![match value {
+                Some(value) => Span::raw(printable(&value)),
+                None => Span::styled("–", theme.muted()),
+            }],
+        )
+    };
+    vec![
+        Line::styled(truncate(&printable(&item.title), columns), theme.title()),
+        Line::styled(truncate(location, columns), theme.muted()),
+        Line::default(),
+        row("Type", Some(type_label(item))),
+        row("Category", Some(item.category.clone())),
+        row("Tags", Some(labels(item).join(", "))),
+        row("Host", host(item).map(String::from)),
+        row("Source", source(item)),
+        row("Created", date(item.created)),
+        row("Updated", date(item.updated)),
+        row("ID", Some(item.id.clone())),
+    ]
+}
+
+fn draw_waiting(frame: &mut Frame, area: Rect, provider: &str) {
+    let theme = theme();
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme.warning())
+        .padding(Padding::horizontal(1));
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(format!("◌ Waiting for {provider}"), theme.warning().bold()),
+            Line::raw("If it asks for approval, its window may be behind others. Esc cancels."),
+        ])
+        .block(block),
+        area,
+    );
+}
+
+fn help_lines() -> Vec<Line<'static>> {
+    let theme = theme();
+    let row = |key: &'static str, label: &'static str| {
+        Line::from(vec![
+            Span::styled(format!("{key:<16}"), theme.key()),
+            Span::raw(label),
+        ])
+    };
+    vec![
+        heading("Items", None),
+        row("⏎", "Pull: show text, or save a file or folder"),
+        row("c", "Copy text while viewing it"),
+        row("o", "Open the item in its own app"),
+        Line::default(),
+        heading("List", None),
+        row("↑↓  j k", "Select an item"),
+        row("Home End  g G", "First / last item"),
+        row("PgUp PgDn", "Scroll details"),
+        row("/", "Filter by text or tag:project/api"),
+        row("v", "Group by tag or type"),
+        row("s", "Sort"),
+        row("r", "Refresh"),
+        Line::default(),
+        heading("General", None),
+        row("Tab", "Next feature"),
+        row("Esc", "Cancel, clear the filter, or quit"),
+        row("q  ^C", "Quit"),
+    ]
+}
+
+#[cfg(test)]
+mod tests;

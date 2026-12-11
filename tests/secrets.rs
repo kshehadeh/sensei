@@ -169,6 +169,8 @@ fn setup_and_status() {
     // The report explains the failure, so there is no second error.
     assert_eq!(status.stderr, "");
     world.fails(&["list"], "not set up");
+    // Without a terminal there is no workspace to open, so show the help.
+    assert!(world.ok(&[]).contains("sensei secrets [OPTIONS] [COMMAND]"));
     world.fails(&["setup"], "not interactive");
     world.fails(&["setup", "--vault", "Nope"], "\"Nope\" was not found");
 

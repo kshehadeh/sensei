@@ -2,6 +2,7 @@ mod capture;
 mod feature;
 pub(crate) mod prompt;
 mod recording;
+mod secrets;
 mod theme;
 pub(crate) mod widgets;
 
@@ -20,6 +21,7 @@ use ratatui::{
     widgets::{Block, Borders, Padding, Paragraph, Wrap},
 };
 use recording::RecordingTab;
+use secrets::SecretsTab;
 use std::{
     io::{self, IsTerminal},
     sync::{
@@ -68,6 +70,11 @@ impl Workspace {
         self.features[self.selected].as_ref()
     }
 
+    fn select(&mut self, index: usize) {
+        self.selected = index;
+        self.active_mut().activate();
+    }
+
     fn active_mut(&mut self) -> &mut dyn Feature {
         self.features[self.selected].as_mut()
     }
@@ -95,7 +102,7 @@ impl Workspace {
                 .position(|feature| feature.quit_state() == wanted)
         };
         if let Some(index) = state(QuitState::Confirm) {
-            self.selected = index;
+            self.select(index);
             self.active_mut().confirm_quit();
         } else if state(QuitState::Finishing).is_none() {
             self.exit = true;
@@ -122,8 +129,8 @@ impl Workspace {
                     self.active_mut().key(key)?;
                 } else {
                     match key.code {
-                        KeyCode::Tab => self.selected = (self.selected + 1) % count,
-                        KeyCode::BackTab => self.selected = (self.selected + count - 1) % count,
+                        KeyCode::Tab => self.select((self.selected + 1) % count),
+                        KeyCode::BackTab => self.select((self.selected + count - 1) % count),
                         _ => self.active_mut().key(key)?,
                     }
                 }
@@ -135,7 +142,17 @@ impl Workspace {
     }
 }
 
+/// Open the workspace on the Recording tab.
 pub fn run() -> Result<()> {
+    run_on(0, None)
+}
+
+/// Open the workspace on the Secrets tab, with the given or default connection.
+pub fn run_secrets(connection: Option<String>) -> Result<()> {
+    run_on(1, connection)
+}
+
+fn run_on(selected: usize, connection: Option<String>) -> Result<()> {
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "The workspace requires an interactive terminal. Use `sensei --help` for CLI commands"
@@ -146,14 +163,19 @@ pub fn run() -> Result<()> {
         .context("Cannot install shutdown handler")?;
     // Declared before the terminal guard so the screen is restored before
     // features wait for their workers.
-    let mut workspace = Workspace::new(vec![feature::open("Recording", || {
-        Ok(Box::new(RecordingTab::new()?))
-    })]);
+    let mut workspace = Workspace::new(vec![
+        feature::deferred("Recording", || Ok(Box::new(RecordingTab::new()?))),
+        Box::new(SecretsTab::new(connection)),
+    ]);
+    workspace.select(selected);
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // The capture worker catches panics and reports them inside the workspace.
-        // Restoring the terminal here would break its still-running event loop.
-        if std::thread::current().name() == Some(capture::WORKER_NAME) {
+        // Workers catch panics and report them inside the workspace. Restoring
+        // the terminal here would break its still-running event loop.
+        if matches!(
+            std::thread::current().name(),
+            Some(capture::WORKER_NAME | secrets::WORKER_NAME)
+        ) {
             return;
         }
         restore_terminal();
@@ -494,11 +516,13 @@ mod tests {
     #[test]
     fn a_feature_that_cannot_open_does_not_block_the_others() {
         thread_local!(static FAIL: Cell<bool> = const { Cell::new(true) });
-        let broken = feature::open("Broken", || {
+        let broken = feature::deferred("Broken", || {
             anyhow::ensure!(!FAIL.get(), "catalog key is missing");
             Ok(Box::<Stub>::default())
         });
         let mut workspace = Workspace::new(vec![broken, Box::<Stub>::default()]);
+        workspace.select(0);
+        workspace.tick().unwrap();
         let failed = screen(&mut workspace, 80, 24);
         assert!(failed.contains("✗ Broken cannot be opened"), "{failed}");
         assert!(failed.contains("catalog key is missing"), "{failed}");

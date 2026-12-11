@@ -6,8 +6,9 @@ pub struct SecretsArgs {
     /// Connection to use instead of the default (see `connection list`)
     #[arg(short, long, global = true, value_name = "ID")]
     pub connection: Option<String>,
+    /// Without a command, open the workspace on the Secrets tab
     #[command(subcommand)]
-    pub command: SecretsCommand,
+    pub command: Option<SecretsCommand>,
 }
 
 #[derive(Debug, Subcommand)]

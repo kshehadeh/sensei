@@ -2,9 +2,15 @@ use super::theme::theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     prelude::*,
-    widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap},
+    widgets::{
+        Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+        ScrollbarState, Wrap,
+    },
 };
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -93,9 +99,11 @@ impl Notice {
     /// Rows the notice needs when wrapped to `columns`, capped so it never
     /// crowds out the content.
     pub fn height(&self, columns: u16) -> u16 {
-        let columns = usize::from(columns.max(1));
-        let prefix = self.label().map_or(2, |label| width(label) + 1);
-        (width(&self.text) + prefix).div_ceil(columns).clamp(1, 3) as u16
+        // Measure real wrapping: a long path moves to a row of its own.
+        Paragraph::new(self.line())
+            .wrap(Wrap { trim: false })
+            .line_count(columns.max(1))
+            .clamp(1, 3) as u16
     }
 }
 
@@ -258,6 +266,77 @@ pub fn field(label: &str, label_width: usize, value: Vec<Span<'static>>) -> Line
     let mut spans = vec![Span::styled(pad(label, label_width), theme().muted())];
     spans.extend(value);
     Line::from(spans)
+}
+
+/// Draw the divider of a details pane beside or below a list, returning the
+/// area for its content.
+pub fn detail_pane(frame: &mut Frame, area: Rect, beside: bool) -> Rect {
+    let (border, padding) = if beside {
+        (Borders::LEFT, Padding::new(3, 1, 0, 0))
+    } else {
+        (Borders::TOP, Padding::new(0, 1, 1, 0))
+    };
+    let block = Block::new()
+        .borders(border)
+        .border_style(theme().border())
+        .padding(padding);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+/// Draw wrapped lines in `inner`, limiting `scroll` to their end. A scroll bar
+/// is drawn on the right edge of `area` when they do not fit.
+pub fn scroll_lines(
+    frame: &mut Frame,
+    area: Rect,
+    inner: Rect,
+    lines: Vec<Line>,
+    scroll: &mut u16,
+) {
+    let theme = theme();
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let overflow = text
+        .line_count(inner.width)
+        .saturating_sub(usize::from(inner.height));
+    *scroll = (*scroll).min(u16::try_from(overflow).unwrap_or(u16::MAX));
+    frame.render_widget(text.scroll((*scroll, 0)), inner);
+    if overflow > 0 {
+        let track = Rect {
+            y: inner.y,
+            height: inner.height,
+            ..area
+        };
+        let mut state = ScrollbarState::new(overflow).position(usize::from(*scroll));
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_style(theme.border())
+                .thumb_style(theme.muted()),
+            track,
+            &mut state,
+        );
+    }
+}
+
+/// A path for display, with the home folder shortened to `~`.
+pub fn display_path(path: &Path) -> String {
+    let Some(home) = dirs::home_dir() else {
+        return path.display().to_string();
+    };
+    // Catalog paths are canonical, so also match a symlinked home directory.
+    let canonical = std::fs::canonicalize(&home).ok();
+    for home in std::iter::once(home).chain(canonical) {
+        if let Ok(rest) = path.strip_prefix(&home) {
+            return if rest.as_os_str().is_empty() {
+                "~".into()
+            } else {
+                format!("~/{}", rest.display())
+            };
+        }
+    }
+    path.display().to_string()
 }
 
 pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -510,6 +589,8 @@ mod tests {
         let notice = Notice::new(Tone::Error, "x".repeat(500));
         assert_eq!(notice.height(80), 3);
         assert_eq!(Notice::new(Tone::Info, "ok").height(80), 1);
+        let path = format!("Exists at {} now", "/long".repeat(16));
+        assert_eq!(Notice::new(Tone::Error, path).height(80), 3);
         assert!(Tone::Error > Tone::Warning && Tone::Warning > Tone::Success);
     }
 

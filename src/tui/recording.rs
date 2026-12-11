@@ -2,7 +2,9 @@ use super::{
     capture::{Message, Session},
     feature::{Feature, QuitState},
     theme::theme,
-    widgets::{self, Hint, Notice, Tone, field, heading, truncate, truncate_start, width},
+    widgets::{
+        self, Hint, Notice, Tone, display_path, field, heading, truncate, truncate_start, width,
+    },
 };
 use crate::{
     catalog::{Catalog, Recording},
@@ -16,8 +18,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     prelude::*,
     widgets::{
-        Block, BorderType, Borders, HighlightSpacing, List, ListItem, ListState, Padding,
-        Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+        Block, BorderType, HighlightSpacing, List, ListItem, ListState, Padding, Paragraph, Wrap,
     },
 };
 use std::{
@@ -730,18 +731,9 @@ impl RecordingTab {
         );
     }
 
-    fn draw_details(&mut self, frame: &mut Frame, area: Rect, divider: Borders) {
+    fn draw_details(&mut self, frame: &mut Frame, area: Rect, beside: bool) {
         let theme = theme();
-        let block = Block::new()
-            .borders(divider)
-            .border_style(theme.border())
-            .padding(if divider == Borders::LEFT {
-                Padding::new(3, 1, 0, 0)
-            } else {
-                Padding::new(0, 1, 1, 0)
-            });
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
+        let inner = widgets::detail_pane(frame, area, beside);
         let Some(recording) = self.current() else {
             frame.render_widget(
                 Paragraph::new("Select a recording to see its details.").style(theme.muted()),
@@ -766,32 +758,7 @@ impl RecordingTab {
             "t to transcribe"
         };
         lines.insert(0, Line::styled(transcription.to_owned(), theme.muted()));
-        let overflow = (lines.len() as u16).saturating_sub(inner.height);
-        self.scroll = self.scroll.min(overflow);
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0)),
-            inner,
-        );
-        if overflow > 0 {
-            let track = Rect {
-                y: inner.y,
-                height: inner.height,
-                ..area
-            };
-            let mut state =
-                ScrollbarState::new(usize::from(overflow)).position(usize::from(self.scroll));
-            frame.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                    .begin_symbol(None)
-                    .end_symbol(None)
-                    .track_style(theme.border())
-                    .thumb_style(theme.muted()),
-                track,
-                &mut state,
-            );
-        }
+        widgets::scroll_lines(frame, area, inner, lines, &mut self.scroll);
     }
 
     fn draw_modal(
@@ -1357,12 +1324,12 @@ impl Feature for RecordingTab {
                 Layout::horizontal([Constraint::Length(list_width), Constraint::Min(0)])
                     .areas(body);
             self.draw_list(frame, list, 2);
-            self.draw_details(frame, details, Borders::LEFT);
+            self.draw_details(frame, details, true);
         } else {
             let [list, details] =
                 Layout::vertical([Constraint::Percentage(45), Constraint::Min(0)]).areas(body);
             self.draw_list(frame, list, 0);
-            self.draw_details(frame, details, Borders::TOP);
+            self.draw_details(frame, details, false);
         }
         if let Some(notice) = self
             .notice
@@ -1729,24 +1696,6 @@ fn expand_home(value: &str) -> PathBuf {
         }
     }
     PathBuf::from(value)
-}
-
-fn display_path(path: &Path) -> String {
-    let Some(home) = dirs::home_dir() else {
-        return path.display().to_string();
-    };
-    // Catalog paths are canonical, so also match a symlinked home directory.
-    let canonical = std::fs::canonicalize(&home).ok();
-    for home in std::iter::once(home).chain(canonical) {
-        if let Ok(rest) = path.strip_prefix(&home) {
-            return if rest.as_os_str().is_empty() {
-                "~".into()
-            } else {
-                format!("~/{}", rest.display())
-            };
-        }
-    }
-    path.display().to_string()
 }
 
 fn file_name(recording: &Recording) -> String {

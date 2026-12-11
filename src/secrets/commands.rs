@@ -22,17 +22,30 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Local, SecondsFormat};
+use clap::CommandFactory;
 use serde::Serialize;
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     sync::Once,
 };
 use unicode_width::UnicodeWidthStr;
 
 pub fn run(args: SecretsArgs) -> Result<()> {
+    let Some(command) = args.command else {
+        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            return crate::tui::run_secrets(args.connection);
+        }
+        // Scripts get help instead of a screen they cannot use.
+        let mut cli = crate::cli::Cli::command();
+        cli.build();
+        let secrets = cli
+            .find_subcommand_mut("secrets")
+            .context("Cannot find the secrets commands")?;
+        return Ok(secrets.print_help()?);
+    };
     let connection = args.connection.as_deref();
-    match args.command {
+    match command {
         SecretsCommand::Setup {
             connect,
             from_store,

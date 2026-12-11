@@ -61,8 +61,9 @@ release without replacing the local build.
 ### Terminal workspace
 
 Run `sensei` (or `sensei tui`) in an interactive terminal to open the Ratatui
-workspace. The header shows the active feature (**Recording** is the first)
-and a live status: the library size, or a red `● REC` clock while capturing.
+workspace. The header shows the **Recording** and [**Secrets**](#secrets-tab)
+tabs and a live status: the library size, or a red `● REC` clock while capturing,
+which stays visible on either tab.
 Recordings are listed on the left with their length and date; the selected
 recording's details and metadata are on the right. Below 84 columns the panes
 stack vertically, and below 60×16 the workspace asks you to resize. The footer
@@ -316,8 +317,30 @@ sensei secrets pull api-token | pbcopy
 ```
 
 This is being ported from [store](https://github.com/kshehadeh/store) in stages.
-Both tools use the same items, so they can be used side by side. The browser,
-renaming, and editing are still only in `store`.
+Both tools use the same items, so they can be used side by side. Renaming and
+editing are still only in `store`.
+
+### Secrets tab
+
+Run `sensei secrets` (or press Tab in the workspace) to browse the vault. Items
+load when you first open the tab, so recording never asks for access to it.
+
+| Key | Action |
+| --- | --- |
+| Enter | Pull: show text, choose a field to show, or save a file or folder |
+| c | Copy text while viewing it, exactly as stored |
+| o | Open the item in 1Password |
+| / | Filter by words, or by tag with `tag:project/api`; Enter keeps the filter |
+| v / s | Group by tag or type / choose the sort order (both are remembered) |
+| r | Refresh |
+| Esc | Cancel what is running, clear the filter, or quit |
+
+Movement keys match the Recording tab. The list and details show metadata only;
+contents are read when you pull an item and forgotten when you close it. Copied
+text stays on the clipboard, but macOS and Windows clipboard history tools are
+asked not to keep it.
+
+### Commands
 
 | Command | What it does |
 | --- | --- |

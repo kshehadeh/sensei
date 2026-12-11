@@ -34,7 +34,7 @@ pub fn absolute(path: &Path) -> Result<PathBuf> {
 
 fn exists(path: &Path) -> anyhow::Error {
     anyhow!(
-        "{} already exists; Sensei never overwrites local files",
+        "A file or folder already exists at {}; Sensei never overwrites local files",
         path.display()
     )
 }

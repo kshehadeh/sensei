@@ -23,6 +23,9 @@ pub enum QuitState {
 /// selected tab, so background work continues while browsing elsewhere.
 pub trait Feature {
     fn title(&self) -> &'static str;
+    /// Called each time the feature is selected, before it is drawn. Anything
+    /// slow or that asks for permission should wait until the first call.
+    fn activate(&mut self) {}
     fn tick(&mut self) -> Result<()>;
     fn key(&mut self, key: KeyEvent) -> Result<()>;
     /// Insert pasted text into the focused field, if there is one.
@@ -61,31 +64,33 @@ pub trait Feature {
 
 type Open = fn() -> Result<Box<dyn Feature>>;
 
-/// Open a feature, or a placeholder explaining why it cannot be used, so one
-/// broken feature does not block the rest of the workspace.
-pub fn open(title: &'static str, open: Open) -> Box<dyn Feature> {
-    open().unwrap_or_else(|error| {
-        Box::new(Unavailable {
-            title,
-            open,
-            message: format!("{error:#}"),
-            retry: false,
-            quit: false,
-        })
+/// A feature that is opened when first selected. If it cannot be opened, the
+/// tab explains why, so it does not block the rest of the workspace.
+pub fn deferred(title: &'static str, open: Open) -> Box<dyn Feature> {
+    Box::new(Unopened {
+        title,
+        open,
+        problem: None,
+        retry: false,
+        quit: false,
     })
 }
 
-struct Unavailable {
+struct Unopened {
     title: &'static str,
     open: Open,
-    message: String,
+    /// Why the last attempt failed, if there was one.
+    problem: Option<String>,
     retry: bool,
     quit: bool,
 }
 
-impl Feature for Unavailable {
+impl Feature for Unopened {
     fn title(&self) -> &'static str {
         self.title
+    }
+    fn activate(&mut self) {
+        self.retry |= self.problem.is_none();
     }
     fn tick(&mut self) -> Result<()> {
         Ok(())
@@ -102,12 +107,18 @@ impl Feature for Unavailable {
         false
     }
     fn status(&self) -> Line<'static> {
-        Line::styled("✗ unavailable", theme().error().bold())
+        match self.problem {
+            Some(_) => Line::styled("✗ unavailable", theme().error().bold()),
+            None => Line::default(),
+        }
     }
     fn hints(&self) -> (Vec<Hint>, Vec<Hint>) {
         (vec![("r", "try again")], vec![("q", "quit")])
     }
     fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(problem) = &self.problem else {
+            return;
+        };
         let theme = theme();
         frame.render_widget(
             Paragraph::new(vec![
@@ -116,7 +127,7 @@ impl Feature for Unavailable {
                     theme.error().bold(),
                 ),
                 Line::default(),
-                Line::raw(self.message.as_str()),
+                Line::raw(problem.as_str()),
                 Line::default(),
                 Line::styled("Press r to try again.", theme.muted()),
             ])
@@ -134,7 +145,7 @@ impl Feature for Unavailable {
         match (self.open)() {
             Ok(feature) => Some(feature),
             Err(error) => {
-                self.message = format!("{error:#}");
+                self.problem = Some(format!("{error:#}"));
                 None
             }
         }
