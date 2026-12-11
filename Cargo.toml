@@ -1,9 +1,9 @@
 [package]
 name = "sensei"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.87"
-description = "Local media tools, starting with macOS system audio and microphone recording"
+description = "Record audio on macOS and use files and text stored in 1Password, from the terminal"
 
 [dependencies]
 anyhow = "1"

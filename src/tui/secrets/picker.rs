@@ -318,11 +318,11 @@ mod tests {
         let (_dir, root) = fixture();
         let file = root.join("sub dir/a file");
         let plain = file.to_str().unwrap().to_string();
-        for pasted in [
-            format!("{plain}\n"),
-            format!("'{plain}'"),
-            plain.replace(' ', "\\ "),
-        ] {
+        let mut forms = vec![format!("{plain}\n"), format!("'{plain}'")];
+        if cfg!(unix) {
+            forms.push(plain.replace(' ', "\\ "));
+        }
+        for pasted in forms {
             let mut picker = FilePicker::new(false, root.clone());
             assert_eq!(picker.paste(&pasted).as_ref(), Some(&file), "{pasted}");
         }

@@ -13,7 +13,7 @@ pub(crate) const VERSION: &str = match option_env!("SENSEI_VERSION") {
 #[command(
     name = "sensei",
     version = VERSION,
-    about = "Local media tools for macOS"
+    about = "Record audio and use stored secrets from the terminal"
 )]
 pub struct Cli {
     #[command(subcommand)]

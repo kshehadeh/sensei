@@ -1,15 +1,31 @@
 # sensei
 
-A Rust CLI and full-screen terminal workspace for local media work. Sensei records macOS system playback,
-microphone input, or both into one WAV file. No account, cloud service, or virtual
-audio driver is required for recording. It can also use items stored in
-[1Password](#secrets).
+A Rust CLI and full-screen terminal workspace with two features:
+
+- **[Recording](#recording)** captures macOS system playback, microphone input, or
+  both into one WAV file, and transcribes it on your Mac. No account, cloud
+  service, or virtual audio driver is required.
+- **[Secrets](#secrets)** keeps files, folders, and text in 1Password, so your other
+  computers can use them.
+
+Recording works on macOS only. Secrets works on macOS and Linux, and is built but
+less tested on Windows.
 
 ## Requirements
 
+To record:
+
 - macOS 15 or newer, with a logged-in desktop and an available display.
-- Rust 1.87 or newer, Xcode Command Line Tools, and CMake to build.
 - System capture permission, plus microphone permission when recording input.
+
+To use secrets:
+
+- The [1Password CLI](https://developer.1password.com/docs/cli/get-started/) and an
+  account it can sign in to.
+
+To build:
+
+- Rust 1.87 or newer, Xcode Command Line Tools, and CMake.
 
 ```sh
 brew install rust cmake
@@ -489,7 +505,7 @@ Release tags (`vMAJOR.MINOR.PATCH`, on commits reachable from `main`) publish:
 | Linux | x86-64, ARM64 | `.tar.gz` |
 | Windows | x86-64 | `.zip` |
 
-Linux and Windows binaries support the CLI and recording library TUI but **cannot record audio yet**.
+Linux and Windows binaries support secrets and the recording library but **cannot record audio yet**.
 macOS binaries are Developer ID signed and notarized using the same
 GoReleaser/Quill approach as store, with a microphone entitlement. Releases
 include `checksums.txt` and update the `sensei` cask in `kshehadeh/homebrew-tap`.

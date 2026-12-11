@@ -90,7 +90,7 @@ homebrew_casks:
     ids: [macos]
     binaries: [sensei]
     homepage: https://github.com/kshehadeh/sensei
-    description: Record macOS system audio and microphone input to WAV from the command line
+    description: Record macOS audio and use files and text stored in 1Password from the terminal
     directory: Casks
     commit_msg_template: 'sensei {{ .Tag }}'
     skip_upload: auto

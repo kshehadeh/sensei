@@ -7,12 +7,13 @@ use sensei::secrets::{
     provider::{Document, Note, Provider},
 };
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use std::{
     fs,
     io::{BufRead, BufReader, Cursor, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
 };
 
 /// A vault and one computer's home folder.
