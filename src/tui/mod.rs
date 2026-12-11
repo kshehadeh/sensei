@@ -1,19 +1,28 @@
 mod capture;
+mod editor;
+mod feature;
+pub(crate) mod prompt;
 mod recording;
+mod secrets;
 mod theme;
-mod widgets;
+pub(crate) mod widgets;
 
 use anyhow::{Context, Result, ensure};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use feature::{Feature, QuitState};
 use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Padding, Paragraph, Wrap},
 };
 use recording::RecordingTab;
+use secrets::SecretsTab;
 use std::{
     io::{self, IsTerminal},
     sync::{
@@ -24,19 +33,127 @@ use std::{
 };
 use theme::theme;
 
-const FEATURES: [&str; 1] = ["Recording"];
 const MIN_WIDTH: u16 = 60;
 const MIN_HEIGHT: u16 = 16;
 
 struct TerminalGuard;
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        restore_terminal();
     }
 }
 
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    // Separate from the rest because legacy Windows consoles reject it.
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+}
+
+/// The open features and which one is selected. It alone decides when the
+/// workspace may close, so a feature cannot abandon another's running work.
+struct Workspace {
+    features: Vec<Box<dyn Feature>>,
+    selected: usize,
+    exit: bool,
+}
+
+impl Workspace {
+    fn new(features: Vec<Box<dyn Feature>>) -> Self {
+        Self {
+            features,
+            selected: 0,
+            exit: false,
+        }
+    }
+
+    fn active(&self) -> &dyn Feature {
+        self.features[self.selected].as_ref()
+    }
+
+    fn select(&mut self, index: usize) {
+        self.selected = index;
+        self.active_mut().activate();
+    }
+
+    fn active_mut(&mut self) -> &mut dyn Feature {
+        self.features[self.selected].as_mut()
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        let mut quit = false;
+        for feature in &mut self.features {
+            feature.tick()?;
+            if let Some(replacement) = feature.replacement() {
+                *feature = replacement;
+            }
+            quit |= feature.take_quit_request();
+        }
+        if quit {
+            self.request_quit();
+        }
+        Ok(())
+    }
+
+    /// Close now, or show the feature whose running work needs a decision.
+    fn request_quit(&mut self) {
+        let state = |wanted| {
+            self.features
+                .iter()
+                .position(|feature| feature.quit_state() == wanted)
+        };
+        if let Some(index) = state(QuitState::Confirm) {
+            self.select(index);
+            self.active_mut().confirm_quit();
+        } else if state(QuitState::Finishing).is_none() {
+            self.exit = true;
+        }
+    }
+
+    /// Handle a termination signal: stop running work without asking.
+    fn shutdown(&mut self) {
+        for feature in &mut self.features {
+            if feature.quit_state() == QuitState::Confirm {
+                feature.shutdown();
+            }
+        }
+        self.request_quit();
+    }
+
+    fn event(&mut self, event: Event) -> Result<()> {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                let count = self.features.len();
+                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    self.request_quit();
+                } else if self.active().has_modal() {
+                    self.active_mut().key(key)?;
+                } else {
+                    match key.code {
+                        KeyCode::Tab => self.select((self.selected + 1) % count),
+                        KeyCode::BackTab => self.select((self.selected + count - 1) % count),
+                        _ => self.active_mut().key(key)?,
+                    }
+                }
+            }
+            Event::Paste(text) => self.active_mut().paste(&text),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Open the workspace on the Recording tab.
 pub fn run() -> Result<()> {
+    run_on(0, None)
+}
+
+/// Open the workspace on the Secrets tab, with the given or default connection.
+pub fn run_secrets(connection: Option<String>) -> Result<()> {
+    run_on(1, connection)
+}
+
+fn run_on(selected: usize, connection: Option<String>) -> Result<()> {
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "The workspace requires an interactive terminal. Use `sensei --help` for CLI commands"
@@ -45,69 +162,59 @@ pub fn run() -> Result<()> {
     let signal = shutdown.clone();
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))
         .context("Cannot install shutdown handler")?;
-    let mut recording = RecordingTab::new()?;
+    // Declared before the terminal guard so the screen is restored before
+    // features wait for their workers.
+    let mut workspace = Workspace::new(vec![
+        feature::deferred("Recording", || Ok(Box::new(RecordingTab::new()?))),
+        Box::new(SecretsTab::new(connection)),
+    ]);
+    workspace.select(selected);
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // The capture worker catches panics and reports them inside the workspace.
-        // Restoring the terminal here would break its still-running event loop.
-        if std::thread::current().name() == Some(capture::WORKER_NAME) {
+        // Workers catch panics and report them inside the workspace. Restoring
+        // the terminal here would break its still-running event loop.
+        if matches!(
+            std::thread::current().name(),
+            Some(capture::WORKER_NAME | secrets::WORKER_NAME)
+        ) {
             return;
         }
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        restore_terminal();
         previous_hook(info);
     }));
     let _guard = TerminalGuard;
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen)?;
+    // Without this, every line break in a paste would act as Enter. Legacy
+    // Windows consoles do not support it.
+    let _ = execute!(io::stdout(), EnableBracketedPaste);
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let mut selected_tab = 0;
     loop {
-        recording.tick()?;
+        workspace.tick()?;
         if shutdown.swap(false, Ordering::Relaxed) {
-            recording.shutdown();
+            workspace.shutdown();
         }
-        if recording.should_exit() {
+        if workspace.exit {
             break;
         }
-        terminal.draw(|frame| draw(frame, &mut recording, selected_tab))?;
+        terminal.draw(|frame| draw(frame, &mut workspace))?;
         if event::poll(Duration::from_millis(100))? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
-                    {
-                        recording.request_quit();
-                    } else if !recording.has_modal()
-                        && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
-                    {
-                        selected_tab = match key.code {
-                            KeyCode::BackTab => {
-                                (selected_tab + FEATURES.len() - 1) % FEATURES.len()
-                            }
-                            _ => (selected_tab + 1) % FEATURES.len(),
-                        };
-                    } else {
-                        recording.key(key)?;
-                    }
-                }
-                Event::Resize(_, _) => {}
-                _ => {}
-            }
+            workspace.event(event::read()?)?;
         }
     }
     Ok(())
 }
 
 /// Lay out the whole workspace: header bar, active feature, and footer.
-fn draw(frame: &mut Frame, recording: &mut RecordingTab, selected_tab: usize) {
+fn draw(frame: &mut Frame, workspace: &mut Workspace) {
     let area = frame.area();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         draw_too_small(frame, area);
         return;
     }
     let content_width = area.width.saturating_sub(4);
-    let notice_height = recording
+    let notice_height = workspace
+        .active()
         .footer_notice()
         .map_or(0, |notice| notice.height(content_width));
     let [header, _, body, footer] = Layout::vertical([
@@ -117,12 +224,14 @@ fn draw(frame: &mut Frame, recording: &mut RecordingTab, selected_tab: usize) {
         Constraint::Length(2 + notice_height),
     ])
     .areas(area);
-    draw_header(frame, header, recording, selected_tab);
-    recording.draw(frame, body.inner(Margin::new(2, 0)));
-    draw_footer(frame, footer, recording);
+    draw_header(frame, header, workspace);
+    workspace
+        .active_mut()
+        .draw(frame, body.inner(Margin::new(2, 0)));
+    draw_footer(frame, footer, workspace.active());
 }
 
-fn draw_header(frame: &mut Frame, area: Rect, recording: &RecordingTab, selected_tab: usize) {
+fn draw_header(frame: &mut Frame, area: Rect, workspace: &Workspace) {
     let theme = theme();
     let block = Block::new()
         .borders(Borders::BOTTOM)
@@ -131,24 +240,66 @@ fn draw_header(frame: &mut Frame, area: Rect, recording: &RecordingTab, selected
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let mut spans = vec![Span::styled(" sensei ", theme.brand()), Span::raw("   ")];
-    for (index, feature) in FEATURES.iter().enumerate() {
+    for (index, feature) in workspace.features.iter().enumerate() {
         if index > 0 {
             spans.push(Span::styled("  ·  ", theme.muted()));
         }
-        spans.push(if index == selected_tab {
-            Span::styled(*feature, theme.title())
+        spans.push(if index == workspace.selected {
+            Span::styled(feature.title(), theme.title())
         } else {
-            Span::styled(*feature, theme.muted())
+            Span::styled(feature.title(), theme.muted())
         });
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+    let tabs = Line::from(spans);
+    let used = (tabs.width() as u16).saturating_add(2).min(inner.width);
+    frame.render_widget(Paragraph::new(tabs), inner);
+    let status_area = Rect {
+        x: inner.x + used,
+        width: inner.width - used,
+        ..inner
+    };
     frame.render_widget(
-        Paragraph::new(recording.status()).alignment(Alignment::Right),
-        inner,
+        Paragraph::new(header_status(workspace, usize::from(status_area.width)))
+            .alignment(Alignment::Right),
+        status_area,
     );
 }
 
-fn draw_footer(frame: &mut Frame, area: Rect, recording: &RecordingTab) {
+/// The selected feature's status, preceded by activity on other tabs. Activity
+/// wins when both do not fit, so a running recording is never hidden.
+fn header_status(workspace: &Workspace, columns: usize) -> Line<'static> {
+    let mut status = workspace.active().status();
+    let activity: Vec<Span> = workspace
+        .features
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != workspace.selected)
+        .filter_map(|(_, feature)| feature.activity())
+        .flat_map(|line| {
+            let style = line.style;
+            line.spans
+                .into_iter()
+                .map(move |span| Span::styled(span.content, style.patch(span.style)))
+                .chain([Span::raw("   ")])
+        })
+        .collect();
+    if activity.is_empty() {
+        return status;
+    }
+    let mut line = Line::from(activity);
+    if line.width() + status.width() <= columns {
+        let style = status.style;
+        line.spans.extend(status.spans.drain(..).map(|span| {
+            let style = style.patch(span.style);
+            Span::styled(span.content, style)
+        }));
+    } else {
+        line.spans.pop();
+    }
+    line
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect, feature: &dyn Feature) {
     let block = Block::new()
         .borders(Borders::TOP)
         .border_style(theme().border())
@@ -157,13 +308,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, recording: &RecordingTab) {
     frame.render_widget(block, area);
     let [notice_area, hints_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-    if let Some(notice) = recording.footer_notice() {
+    if let Some(notice) = feature.footer_notice() {
         frame.render_widget(
             Paragraph::new(notice.line()).wrap(Wrap { trim: false }),
             notice_area,
         );
     }
-    let (hints, pinned) = recording.hints();
+    let (hints, pinned) = feature.hints();
     frame.render_widget(
         Paragraph::new(widgets::hint_line(
             &hints,
@@ -200,15 +351,17 @@ fn draw_too_small(frame: &mut Frame, area: Rect) {
 mod tests {
     use super::*;
     use crate::catalog::Catalog;
+    use crossterm::event::KeyEvent;
     use ratatui::backend::TestBackend;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        time::Instant,
+    };
 
-    fn render(width: u16, height: u16) -> String {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tab = RecordingTab::for_tests(
-            Catalog::open_for_tests(&dir.path().join("sensei.db")).unwrap(),
-        );
+    fn screen(workspace: &mut Workspace, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| draw(frame, &mut tab, 0)).unwrap();
+        terminal.draw(|frame| draw(frame, workspace)).unwrap();
         let buffer = terminal.backend().buffer();
         (0..height)
             .map(|y| {
@@ -218,6 +371,170 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn recording() -> (tempfile::TempDir, RecordingTab) {
+        let dir = tempfile::tempdir().unwrap();
+        let tab = RecordingTab::for_tests(
+            Catalog::open_for_tests(&dir.path().join("sensei.db")).unwrap(),
+        );
+        (dir, tab)
+    }
+
+    fn render(width: u16, height: u16) -> String {
+        let (_dir, tab) = recording();
+        screen(&mut Workspace::new(vec![Box::new(tab)]), width, height)
+    }
+
+    fn press(workspace: &mut Workspace, code: KeyCode) {
+        workspace
+            .event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+            .unwrap();
+        workspace.tick().unwrap();
+    }
+
+    /// A second tab that records what the workspace sends it.
+    #[derive(Default)]
+    struct Stub {
+        seen: Rc<RefCell<String>>,
+        quit: bool,
+    }
+    impl Feature for Stub {
+        fn title(&self) -> &'static str {
+            "Stub"
+        }
+        fn tick(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn key(&mut self, key: KeyEvent) -> Result<()> {
+            match key.code {
+                KeyCode::Char('q') => self.quit = true,
+                KeyCode::Char(ch) => self.seen.borrow_mut().push(ch),
+                _ => {}
+            }
+            Ok(())
+        }
+        fn paste(&mut self, text: &str) {
+            self.seen.borrow_mut().push_str(text);
+        }
+        fn has_modal(&self) -> bool {
+            false
+        }
+        fn status(&self) -> Line<'static> {
+            Line::raw("stub status")
+        }
+        fn hints(&self) -> (Vec<widgets::Hint>, Vec<widgets::Hint>) {
+            (vec![("z", "stub")], vec![])
+        }
+        fn draw(&mut self, _: &mut Frame, _: Rect) {}
+        fn take_quit_request(&mut self) -> bool {
+            std::mem::take(&mut self.quit)
+        }
+    }
+
+    fn until(workspace: &mut Workspace, done: impl Fn(&Workspace) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done(workspace) {
+            assert!(Instant::now() < deadline, "workspace did not settle");
+            workspace.tick().unwrap();
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn tabs_route_input_and_quit_when_idle() {
+        let (_dir, tab) = recording();
+        let seen = Rc::new(RefCell::new(String::new()));
+        let stub = Stub {
+            seen: seen.clone(),
+            quit: false,
+        };
+        let mut workspace = Workspace::new(vec![Box::new(tab), Box::new(stub)]);
+        press(&mut workspace, KeyCode::Char('i'));
+        // An open dialog keeps Tab, and pastes go to its field.
+        press(&mut workspace, KeyCode::Tab);
+        workspace
+            .event(Event::Paste("/tmp/pasted.wav\n".into()))
+            .unwrap();
+        let import = screen(&mut workspace, 100, 30);
+        assert!(import.contains("/tmp/pasted.wav"), "{import}");
+        press(&mut workspace, KeyCode::Esc);
+        press(&mut workspace, KeyCode::Tab);
+        press(&mut workspace, KeyCode::Char('n'));
+        workspace.event(Event::Paste("!".into())).unwrap();
+        assert_eq!(*seen.borrow(), "n!");
+        let stub = screen(&mut workspace, 100, 30);
+        assert!(stub.contains("Recording  ·  Stub"), "{stub}");
+        assert!(stub.contains("stub status") && stub.contains("z stub"));
+        press(&mut workspace, KeyCode::BackTab);
+        assert_eq!(workspace.selected, 0);
+        press(&mut workspace, KeyCode::BackTab);
+        press(&mut workspace, KeyCode::Char('q'));
+        assert!(workspace.exit);
+    }
+
+    #[test]
+    fn recording_stays_visible_and_blocks_quitting_from_other_tabs() {
+        let (_dir, mut tab) = recording();
+        tab.record_for_tests();
+        let mut workspace = Workspace::new(vec![Box::new(tab), Box::<Stub>::default()]);
+        press(&mut workspace, KeyCode::Tab);
+        until(&mut workspace, |workspace| {
+            header_status(workspace, 80).to_string().contains("● REC")
+        });
+        for (width, both) in [(100, true), (MIN_WIDTH, false)] {
+            let screen = screen(&mut workspace, width, 30);
+            let header = screen.lines().next().unwrap();
+            assert!(header.contains("● REC"), "{header}");
+            assert_eq!(header.contains("stub status"), both, "{header}");
+        }
+        press(&mut workspace, KeyCode::Char('q'));
+        assert!(!workspace.exit);
+        assert_eq!(workspace.selected, 0);
+        assert!(workspace.active().has_modal());
+        press(&mut workspace, KeyCode::Char('n'));
+        assert!(!workspace.active().has_modal());
+        assert_eq!(workspace.active().quit_state(), QuitState::Confirm);
+        press(&mut workspace, KeyCode::Char('q'));
+        press(&mut workspace, KeyCode::Char('y'));
+        until(&mut workspace, |workspace| workspace.exit);
+        assert_eq!(workspace.active().quit_state(), QuitState::Ready);
+    }
+
+    #[test]
+    fn termination_signal_saves_without_asking() {
+        let (_dir, mut tab) = recording();
+        tab.record_for_tests();
+        let mut workspace = Workspace::new(vec![Box::new(tab), Box::<Stub>::default()]);
+        workspace.selected = 1;
+        workspace.shutdown();
+        assert!(!workspace.exit);
+        assert_eq!(workspace.selected, 1);
+        until(&mut workspace, |workspace| workspace.exit);
+        assert_eq!(workspace.selected, 1);
+    }
+
+    #[test]
+    fn a_feature_that_cannot_open_does_not_block_the_others() {
+        thread_local!(static FAIL: Cell<bool> = const { Cell::new(true) });
+        let broken = feature::deferred("Broken", || {
+            anyhow::ensure!(!FAIL.get(), "catalog key is missing");
+            Ok(Box::<Stub>::default())
+        });
+        let mut workspace = Workspace::new(vec![broken, Box::<Stub>::default()]);
+        workspace.select(0);
+        workspace.tick().unwrap();
+        let failed = screen(&mut workspace, 80, 24);
+        assert!(failed.contains("✗ Broken cannot be opened"), "{failed}");
+        assert!(failed.contains("catalog key is missing"), "{failed}");
+        press(&mut workspace, KeyCode::Tab);
+        assert_eq!(workspace.active().title(), "Stub");
+        press(&mut workspace, KeyCode::Tab);
+        press(&mut workspace, KeyCode::Char('r'));
+        assert_eq!(workspace.active().title(), "Broken");
+        FAIL.set(false);
+        press(&mut workspace, KeyCode::Char('r'));
+        assert_eq!(workspace.active().title(), "Stub");
     }
 
     #[test]
@@ -237,30 +554,21 @@ mod tests {
 
     #[test]
     fn errors_use_the_footer_and_successes_use_a_toast() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tab = RecordingTab::for_tests(
-            Catalog::open_for_tests(&dir.path().join("sensei.db")).unwrap(),
-        );
-        let screen = |tab: &mut RecordingTab| {
-            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-            terminal.draw(|frame| draw(frame, tab, 0)).unwrap();
-            let buffer = terminal.backend().buffer();
-            (0..30)
-                .map(|y| {
-                    (0..100)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect::<String>()
-                })
+        let rows = |tone, text| {
+            let (_dir, mut tab) = recording();
+            tab.notify_for_tests(tone, text);
+            let mut workspace = Workspace::new(vec![Box::new(tab)]);
+            screen(&mut workspace, 100, 30)
+                .lines()
+                .map(String::from)
                 .collect::<Vec<_>>()
         };
-        tab.notify_for_tests(widgets::Tone::Error, "Import failed");
-        let rows = screen(&mut tab);
+        let failed = rows(widgets::Tone::Error, "Import failed");
         assert!(
-            rows[rows.len() - 2].contains("✗ ERROR  Import failed"),
-            "{rows:#?}"
+            failed[failed.len() - 2].contains("✗ ERROR  Import failed"),
+            "{failed:#?}"
         );
-        tab.notify_for_tests(widgets::Tone::Success, "Metadata saved");
-        let rows = screen(&mut tab);
+        let rows = rows(widgets::Tone::Success, "Metadata saved");
         assert!(!rows[rows.len() - 2].contains("Metadata saved"));
         let toast = rows
             .iter()

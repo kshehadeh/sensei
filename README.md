@@ -1,14 +1,31 @@
 # sensei
 
-A Rust CLI and full-screen terminal workspace for local media work. Sensei records macOS system playback,
-microphone input, or both into one WAV file. No account, cloud service, or virtual
-audio driver is required.
+A Rust CLI and full-screen terminal workspace with two features:
+
+- **[Recording](#recording)** captures macOS system playback, microphone input, or
+  both into one WAV file, and transcribes it on your Mac. No account, cloud
+  service, or virtual audio driver is required.
+- **[Secrets](#secrets)** keeps files, folders, and text in 1Password, so your other
+  computers can use them.
+
+Recording works on macOS only. Secrets works on macOS and Linux, and is built but
+less tested on Windows.
 
 ## Requirements
 
+To record:
+
 - macOS 15 or newer, with a logged-in desktop and an available display.
-- Rust 1.87 or newer, Xcode Command Line Tools, and CMake to build.
 - System capture permission, plus microphone permission when recording input.
+
+To use secrets:
+
+- The [1Password CLI](https://developer.1password.com/docs/cli/get-started/) and an
+  account it can sign in to.
+
+To build:
+
+- Rust 1.87 or newer, Xcode Command Line Tools, and CMake.
 
 ```sh
 brew install rust cmake
@@ -60,8 +77,9 @@ release without replacing the local build.
 ### Terminal workspace
 
 Run `sensei` (or `sensei tui`) in an interactive terminal to open the Ratatui
-workspace. The header shows the active feature (**Recording** is the first)
-and a live status: the library size, or a red `● REC` clock while capturing.
+workspace. The header shows the **Recording** and [**Secrets**](#secrets-tab)
+tabs and a live status: the library size, or a red `● REC` clock while capturing,
+which stays visible on either tab.
 Recordings are listed on the left with their length and date; the selected
 recording's details and metadata are on the right. Below 84 columns the panes
 stack vertically, and below 60×16 the workspace asks you to resize. The footer
@@ -77,6 +95,8 @@ Feedback depends on severity:
   **RECORDING FAILED** banner replaces the recording banner with the source and
   the reason, and the header shows `✗ recording failed`. It stays while you
   browse; press `n` to try again or `x` (or Esc) to dismiss it.
+- If the catalog cannot be opened, the Recording tab shows the reason instead of
+  closing Sensei; fix the problem and press `r` to try again.
 
 Colors follow your terminal palette and are never the only signal: every state
 also has a symbol or label. Set `NO_COLOR=1` (or use `TERM=dumb`) for a
@@ -102,8 +122,10 @@ monochrome theme that uses bold, dim, and reverse video instead.
 | q / Ctrl+C | Quit; during capture, confirm stopping and saving first |
 | Esc | Cancel a dialog, dismiss a failure banner, or quit when neither is open |
 
-In an input dialog, type to append, Backspace to remove, and Ctrl+U to clear a
-field. Tab switches fields; Enter advances from key to value, then saves.
+Input fields everywhere support the usual editing keys: arrows, Home/End, and
+Alt or Ctrl with ←/→ to move by word; Backspace, Delete, Ctrl+W to delete a word,
+and Ctrl+U to clear the field. Line breaks around a paste are dropped, and pasted text never
+triggers shortcuts in terminals that support bracketed paste. Tab switches fields; Enter advances from key to value, then saves.
 Ctrl+S also saves metadata. Metadata is displayed in the right details pane.
 Use `a` with an existing key to update its value. There is no separate metadata
 manager or shortcut for deleting individual entries. Metadata changes never
@@ -152,7 +174,8 @@ recordings there by default. To use a different folder, create
 recordings_dir = "~/Audio Recordings"
 ```
 
-Paths can be absolute or relative to your home directory. Press `r` to pick up
+Set `SENSEI_CONFIG` to use a different settings file. Paths can be absolute or
+relative to your home directory. Press `r` to pick up
 the change in an open workspace. The folder is created when you first record to
 it. Existing catalog entries and files stay in place; use `i` to import an
 uncataloged WAV from another folder. The CLI `--output` flag still overrides
@@ -291,6 +314,154 @@ applications, not from a selectable output device. `devices` lists microphone
 inputs only. Use headphones with `both` to avoid the microphone also picking up
 speaker playback; this version does not perform echo cancellation.
 
+## Secrets
+
+`sensei secrets` works with files, folders, and text kept in a password manager,
+so other computers with access to the same vault can use them. 1Password is
+supported through its own command line tool, which handles signing in:
+
+```sh
+brew install --cask 1password-cli
+# Then turn on Settings > Developer > Integrate with 1Password CLI in the app.
+sensei secrets setup
+sensei secrets status
+```
+
+```sh
+sensei secrets keep ~/.env --name root-env --tag project/api   # on one computer
+sensei secrets pull root-env --to ~/.env                       # on another
+pbpaste | sensei secrets keep --text --name api-token
+sensei secrets pull api-token | pbcopy
+```
+
+This is a port of [store](https://github.com/kshehadeh/store). Both tools use the
+same items, so they can be used side by side.
+
+### Secrets tab
+
+Run `sensei secrets` (or press Tab in the workspace) to browse the vault. Items
+load when you first open the tab, so recording never asks for access to it.
+
+| Key | Action |
+| --- | --- |
+| Enter | Pull: show text, choose a field to show, or save a file or folder |
+| c | Copy text while viewing it, exactly as stored |
+| o | Open the item in 1Password |
+| n | Add a file, folder, or text, then name it and add a description and tags |
+| e | Rename the selected item, or [all marked items](#rename-several-items) |
+| Space / * | Mark an item / mark everything shown, or remove the marks |
+| a | Edit the description and tags |
+| u | Replace the content of an item that Sensei or `store` added |
+| d / Delete | Delete, after confirming with `y` |
+| / | Filter by words, or by tag with `tag:project/api`; Enter keeps the filter |
+| v / s | Group by tag or type / choose the sort order (both are remembered) |
+| r | Refresh |
+| Esc | Cancel what is running, clear the filter, remove marks, or quit |
+
+To choose a file or folder, type to filter, use ← and → to move between folders,
+or paste or drop a path. Dotfiles are shown. Text is hidden as you enter it:
+Ctrl+T shows it, Ctrl+J adds a line, and Enter continues.
+
+If a change fails, its dialog comes back with everything you entered. Items are
+read again before each change, so one that changed elsewhere is not overwritten.
+Adding never replaces an existing item. Leaving while a change is being saved asks
+first, because stopping it may or may not undo it.
+
+Movement keys match the Recording tab. The list and details show metadata only;
+contents are read when you pull an item and forgotten when you close it. Copied
+text stays on the clipboard, but macOS and Windows clipboard history tools are
+asked not to keep it.
+
+#### Rename several items
+
+To make names consistent, mark items with Space and press `e`. Your
+[coding agent](#coding-agent) suggests names, following any guidance you give,
+such as "kebab-case, starting with the project". Guidance is remembered.
+
+Review the suggestions before anything changes: Space checks or unchecks one, `a`
+checks all, and Enter renames the checked items. Names that clash are flagged with
+`!` and start unchecked. An item renamed elsewhere in the meantime is left alone.
+
+The agent is sent the marked items' names, types, tags, descriptions, file names,
+field labels, hosts, and source paths, and the names of your other items. Contents
+are never read or sent.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `setup [--vault V] [--account A] [--as ID]` | Choose a vault. Offers to import existing `store` settings. |
+| `setup --from-store` | Import connections and preferences from `store` without asking. |
+| `status` | Check settings, sign-in, and vault access. Exits nonzero if something is wrong. |
+| `list [--tag T]... [--json]` | List stored items. Never reads their contents. |
+| `keep PATH --name N [--tag T]... [--description D]` | Store a file, or a folder as a ZIP, replacing what was stored under that name. |
+| `keep --text --name N` | Store piped text, or ask for it with a hidden prompt. |
+| `pull [NAME] [--tag T]... [--id ID] [--to PATH]` | Retrieve an item. With nothing given, choose from the most recent. |
+| `pull NAME --field F`, `pull NAME --as-zip` | Read one field of a login or similar item, or save a folder's ZIP file. |
+| `delete NAME`, `delete --id ID` | Delete an item after you type `yes`. 1Password keeps it in Recently Deleted for 30 days. |
+| `connection add`, `list`, `default ID`, `remove ID` | Manage several vaults. |
+
+1Password may ask you to approve access the first time, in a window that can open
+behind others. Sensei waits for your answer and says so after a moment.
+
+Add `-c ID` to any command to use a connection other than the default.
+
+- **Storing:** `keep` replaces only items that it or `store` created, and stops if
+  the name belongs to anything else. Symlinks, special files, and folders over
+  4 GiB or 100,000 entries are refused. Descriptions are passed to `op` as
+  command arguments, which other programs on your computer can see, so keep
+  secrets out of them. Contents are never passed that way.
+- **Retrieving:** text and fields go to stdout exactly as stored, and messages go
+  to stderr. Files and folders need a path: `--to`, or the one you are asked for.
+  Nothing local is ever overwritten, restored files are private to you, and
+  Ctrl+C removes anything partly downloaded.
+
+Any item in the vault with a tag under `store/` is listed, whoever created it.
+`--tag project/api` means `store/project/api` and matches whole segments, so
+`project` matches `project/api` but not `projectile`. Repeated tags must all
+match. Automatic tags can be used too, such as `--tag meta/type/folder`.
+
+Connections are saved in `~/.config/sensei/secrets.json`, readable only by you.
+It holds account and vault identifiers, never passwords or tokens. An import
+copies `store`'s settings once, including its coding agent if you have not chosen one; later changes in either tool are not shared.
+
+Set `SENSEI_SECRETS_OP_BIN` if `op` is not on your PATH, and
+`SENSEI_SECRETS_CONFIG` to keep the settings in a different file.
+
+## Coding agent
+
+Sensei can ask a coding agent you already use for suggestions. For now, the
+Secrets tab uses it to rename several items at once.
+
+```sh
+sensei agent list         # which are installed, and how to install the rest
+sensei agent set          # choose from the installed agents
+sensei agent set claude   # or set one by name
+sensei agent show
+sensei agent clear
+```
+
+Sensei knows `claude`, `codex`, `gemini`, `droid`, `copilot`, `cursor`, `opencode`,
+`goose`, `qwen`, `auggie`, `kimi`, and `vibe`. Any other agent that speaks the
+[Agent Client Protocol](https://agentclientprotocol.com) can be set by its full
+command line, such as `sensei agent set my-agent --acp`. Names are looked up on
+each use, and Node.js is found even if it is only installed by a version manager.
+
+The choice is saved in `~/.config/sensei/config.toml`, leaving your other settings
+and comments as they are:
+
+```toml
+[agent]
+name = "claude"                      # or:
+# command = ["my-agent", "--acp"]
+```
+
+Sensei gives the agent no file or terminal access, starts it in an empty folder
+without Sensei's or 1Password's credentials, and rejects everything it asks
+permission for. It is still a program running as you, so use only agents you
+trust. If it fails, the message includes the end of its own output; often it only
+needs you to sign in by running it once yourself.
+
 ## Development
 
 ```sh
@@ -304,7 +475,10 @@ PCM layouts, timestamp mixing, and resampling against an analytic waveform.
 They also cover catalog persistence and v1 migration, discovery/import, metadata isolation,
 display names, delete confirmation, Trash failures and active-file protection,
 capture cancellation and failure handling with controlled capture fixtures,
-quit/save races, and TUI layouts at multiple sizes. Live terminal checks can use
+quit/save races, and TUI layouts at multiple sizes. `tests/secrets.rs` runs the
+secrets commands against `examples/fakeop.rs`, a simulated 1Password CLI, and
+`tests/agent.rs` uses `examples/fakeagent.rs`, so no test touches a real vault or
+asks a real agent. Live terminal checks can use
 a temporary `HOME` to avoid modifying the real catalog or scanning personal
 recordings.
 Live capture also needs manual permission and hardware checks:
@@ -331,7 +505,7 @@ Release tags (`vMAJOR.MINOR.PATCH`, on commits reachable from `main`) publish:
 | Linux | x86-64, ARM64 | `.tar.gz` |
 | Windows | x86-64 | `.zip` |
 
-Linux and Windows binaries support the CLI and recording library TUI but **cannot record audio yet**.
+Linux and Windows binaries support secrets and the recording library but **cannot record audio yet**.
 macOS binaries are Developer ID signed and notarized using the same
 GoReleaser/Quill approach as store, with a microphone entitlement. Releases
 include `checksums.txt` and update the `sensei` cask in `kshehadeh/homebrew-tap`.

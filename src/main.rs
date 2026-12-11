@@ -1,7 +1,8 @@
 use clap::Parser;
 use sensei::{
     catalog::Catalog,
-    cli::{Cli, Command, KeyCommand},
+    cli::{Cli, Command, KeyCommand, Reported},
+    process::Cancelled,
 };
 
 fn main() -> std::process::ExitCode {
@@ -21,6 +22,8 @@ fn main() -> std::process::ExitCode {
             }
         }),
         Some(Command::Record(args)) => sensei::recorder::record(args),
+        Some(Command::Secrets(args)) => sensei::secrets::run(args),
+        Some(Command::Agent { command }) => sensei::agent::run(command),
         Some(Command::Key { command }) => match command {
             KeyCommand::Export { file } => Catalog::export_key(&file)
                 .map(|()| println!("Catalog key exported to {}", file.display())),
@@ -32,7 +35,14 @@ fn main() -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("sensei: {error:#}");
+            if error.is::<Cancelled>() {
+                eprintln!("{error}");
+                // The conventional exit code after Ctrl+C.
+                return std::process::ExitCode::from(130);
+            }
+            if !error.is::<Reported>() {
+                eprintln!("sensei: {error:#}");
+            }
             std::process::ExitCode::FAILURE
         }
     }

@@ -1,9 +1,15 @@
-use super::theme::theme;
+use super::{editor::TextField, theme::theme};
 use ratatui::{
     prelude::*,
-    widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap},
+    widgets::{
+        Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+        ScrollbarState, Wrap,
+    },
 };
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -92,9 +98,11 @@ impl Notice {
     /// Rows the notice needs when wrapped to `columns`, capped so it never
     /// crowds out the content.
     pub fn height(&self, columns: u16) -> u16 {
-        let columns = usize::from(columns.max(1));
-        let prefix = self.label().map_or(2, |label| width(label) + 1);
-        (width(&self.text) + prefix).div_ceil(columns).clamp(1, 3) as u16
+        // Measure real wrapping: a long path moves to a row of its own.
+        Paragraph::new(self.line())
+            .wrap(Wrap { trim: false })
+            .line_count(columns.max(1))
+            .clamp(1, 3) as u16
     }
 }
 
@@ -130,6 +138,22 @@ pub type Hint = (&'static str, &'static str);
 
 pub fn width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
+}
+
+/// Marks the selected row of a list.
+pub fn selection_bar(active: bool) -> Span<'static> {
+    if active {
+        Span::styled("▌ ", theme().accent())
+    } else {
+        Span::raw("  ")
+    }
+}
+
+/// Replace control characters, which could disturb the terminal.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
 }
 
 /// Truncate to `max` display cells on grapheme boundaries, ending with `…`.
@@ -243,6 +267,77 @@ pub fn field(label: &str, label_width: usize, value: Vec<Span<'static>>) -> Line
     Line::from(spans)
 }
 
+/// Draw the divider of a details pane beside or below a list, returning the
+/// area for its content.
+pub fn detail_pane(frame: &mut Frame, area: Rect, beside: bool) -> Rect {
+    let (border, padding) = if beside {
+        (Borders::LEFT, Padding::new(3, 1, 0, 0))
+    } else {
+        (Borders::TOP, Padding::new(0, 1, 1, 0))
+    };
+    let block = Block::new()
+        .borders(border)
+        .border_style(theme().border())
+        .padding(padding);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+/// Draw wrapped lines in `inner`, limiting `scroll` to their end. A scroll bar
+/// is drawn on the right edge of `area` when they do not fit.
+pub fn scroll_lines(
+    frame: &mut Frame,
+    area: Rect,
+    inner: Rect,
+    lines: Vec<Line>,
+    scroll: &mut u16,
+) {
+    let theme = theme();
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let overflow = text
+        .line_count(inner.width)
+        .saturating_sub(usize::from(inner.height));
+    *scroll = (*scroll).min(u16::try_from(overflow).unwrap_or(u16::MAX));
+    frame.render_widget(text.scroll((*scroll, 0)), inner);
+    if overflow > 0 {
+        let track = Rect {
+            y: inner.y,
+            height: inner.height,
+            ..area
+        };
+        let mut state = ScrollbarState::new(overflow).position(usize::from(*scroll));
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_style(theme.border())
+                .thumb_style(theme.muted()),
+            track,
+            &mut state,
+        );
+    }
+}
+
+/// A path for display, with the home folder shortened to `~`.
+pub fn display_path(path: &Path) -> String {
+    let Some(home) = dirs::home_dir() else {
+        return path.display().to_string();
+    };
+    // Catalog paths are canonical, so also match a symlinked home directory.
+    let canonical = std::fs::canonicalize(&home).ok();
+    for home in std::iter::once(home).chain(canonical) {
+        if let Ok(rest) = path.strip_prefix(&home) {
+            return if rest.as_os_str().is_empty() {
+                "~".into()
+            } else {
+                format!("~/{}", rest.display())
+            };
+        }
+    }
+    path.display().to_string()
+}
+
 pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width);
     let height = height.min(area.height);
@@ -275,19 +370,56 @@ pub fn dialog(
     inner
 }
 
-/// A labelled single-line text field, four rows tall. The terminal cursor is
-/// placed at the insertion point while focused.
-pub fn input(
+/// A labelled multi-line field that fills `area` and keeps the cursor in view.
+/// A masked field shows only that it has content, never its length.
+pub fn text_area(
     frame: &mut Frame,
     area: Rect,
     label: &str,
-    value: &str,
+    value: &TextField,
     placeholder: &str,
+    masked: bool,
     focused: bool,
 ) {
+    const MASK: &str = "••••••••";
+    let inner = field_frame(frame, area, label, focused);
+    let (rows, (row, column)) = if value.is_empty() {
+        frame.render_widget(
+            Paragraph::new(placeholder.to_string()).style(theme().muted()),
+            inner,
+        );
+        (vec![], (0, 0))
+    } else if masked {
+        (vec![MASK.to_string()], (0, width(MASK)))
+    } else {
+        // Leave a cell for the cursor after a full row.
+        value.rows(usize::from(inner.width.saturating_sub(1)).max(1))
+    };
+    let first = (row + 1).saturating_sub(usize::from(inner.height));
+    if !rows.is_empty() {
+        let shown = rows.into_iter().skip(first).map(Line::raw);
+        frame.render_widget(Paragraph::new(shown.collect::<Vec<_>>()), inner);
+    }
+    if focused {
+        place_cursor(frame, inner, column, row.saturating_sub(first));
+    }
+}
+
+fn place_cursor(frame: &mut Frame, area: Rect, column: usize, row: usize) {
+    if area.width > 0 && area.height > 0 {
+        let limit = |value: usize, size: u16| (value as u16).min(size - 1);
+        frame.set_cursor_position(Position::new(
+            area.x + limit(column, area.width),
+            area.y + limit(row, area.height),
+        ));
+    }
+}
+
+/// Draw a field's label and border, returning the area for its text.
+fn field_frame(frame: &mut Frame, area: Rect, label: &str, focused: bool) -> Rect {
     let theme = theme();
     let [label_area, field_area] =
-        Layout::vertical([Constraint::Length(1), Constraint::Length(3)]).areas(area);
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     frame.render_widget(
         Paragraph::new(label.to_string()).style(if focused {
             theme.title()
@@ -306,17 +438,63 @@ pub fn input(
         .padding(Padding::horizontal(1));
     let inner = block.inner(field_area);
     frame.render_widget(block, field_area);
+    inner
+}
+
+/// A labelled single-line text field, four rows tall. The terminal cursor is
+/// placed at the insertion point while focused.
+pub fn input(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    value: &TextField,
+    placeholder: &str,
+    focused: bool,
+) {
+    let area = Rect {
+        height: area.height.min(4),
+        ..area
+    };
+    let inner = field_frame(frame, area, label, focused);
+    input_text(frame, inner, value, placeholder, focused);
+}
+
+/// Like [`input`] in a single row, for dialogs on short screens.
+pub fn compact_input(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    value: &TextField,
+    placeholder: &str,
+    focused: bool,
+) {
+    let theme = theme();
+    let [label_area, inner] =
+        Layout::horizontal([Constraint::Length(13), Constraint::Min(0)]).areas(area);
+    let style = if focused { theme.key() } else { theme.muted() };
+    frame.render_widget(Paragraph::new(label.to_string()).style(style), label_area);
+    input_text(frame, inner, value, placeholder, focused);
+}
+
+/// Draw a field's text in one row, with the cursor if it is focused.
+pub fn input_text(
+    frame: &mut Frame,
+    area: Rect,
+    value: &TextField,
+    placeholder: &str,
+    focused: bool,
+) {
+    let (text, cursor) = value.window(usize::from(area.width));
     if value.is_empty() {
         frame.render_widget(
-            Paragraph::new(placeholder.to_string()).style(theme.muted()),
-            inner,
+            Paragraph::new(placeholder.to_string()).style(theme().muted()),
+            area,
         );
+    } else {
+        frame.render_widget(Paragraph::new(text), area);
     }
-    let visible = tail(value, usize::from(inner.width.saturating_sub(1)));
-    let cells = width(&visible) as u16;
-    frame.render_widget(Paragraph::new(visible), inner);
-    if focused && inner.width > 0 && inner.height > 0 {
-        frame.set_cursor_position(Position::new(inner.x + cells.min(inner.width - 1), inner.y));
+    if focused {
+        place_cursor(frame, area, cursor, 0);
     }
 }
 
@@ -363,6 +541,8 @@ mod tests {
         let notice = Notice::new(Tone::Error, "x".repeat(500));
         assert_eq!(notice.height(80), 3);
         assert_eq!(Notice::new(Tone::Info, "ok").height(80), 1);
+        let path = format!("Exists at {} now", "/long".repeat(16));
+        assert_eq!(Notice::new(Tone::Error, path).height(80), 3);
         assert!(Tone::Error > Tone::Warning && Tone::Warning > Tone::Success);
     }
 
@@ -381,5 +561,32 @@ mod tests {
         }
         let error = text(&Notice::new(Tone::Error, "boom").line());
         assert_eq!(error, " ✗ ERROR  boom");
+    }
+
+    #[test]
+    fn text_area_masks_content_and_follows_its_end() {
+        use ratatui::backend::TestBackend;
+        let render = |value: &str, masked: bool| {
+            let value = &TextField::from(value);
+            let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+            terminal
+                .draw(|frame| text_area(frame, frame.area(), "Text", value, "Empty", masked, true))
+                .unwrap();
+            terminal.backend().to_string()
+        };
+        assert!(render("", true).contains("Empty"));
+        // The mask reveals neither the text nor its length.
+        assert_eq!(render("hunter2", true), render(&"x\n".repeat(40), true));
+        assert!(!render("hunter2", true).contains("hunter2"));
+        let shown = render("1st\n2nd\n3rd\n4th\n5th", false);
+        assert!(shown.contains("5th") && !shown.contains("1st"), "{shown}");
+        for (width, height) in [(1, 1), (3, 3), (4, 6)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    text_area(frame, frame.area(), "T", &"项目\tx".into(), "", false, true)
+                })
+                .unwrap();
+        }
     }
 }

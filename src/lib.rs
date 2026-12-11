@@ -1,10 +1,14 @@
+pub mod agent;
 pub mod audio;
 pub mod backend;
 pub mod catalog;
 pub mod cli;
+mod console;
 pub mod output;
 pub mod paths;
+pub mod process;
 pub mod recorder;
+pub mod secrets;
 pub mod transcription;
 pub mod tui;
 pub mod update;

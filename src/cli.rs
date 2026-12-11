@@ -1,3 +1,6 @@
+pub mod agent;
+pub mod secrets;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{path::PathBuf, time::Duration};
 
@@ -10,7 +13,7 @@ pub(crate) const VERSION: &str = match option_env!("SENSEI_VERSION") {
 #[command(
     name = "sensei",
     version = VERSION,
-    about = "Local media tools for macOS"
+    about = "Record audio and use stored secrets from the terminal"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -25,6 +28,13 @@ pub enum Command {
     Record(RecordArgs),
     /// List available microphone IDs and the default input
     Devices,
+    /// Use files and text stored in a password manager such as 1Password
+    Secrets(secrets::SecretsArgs),
+    /// Choose the coding agent that Sensei asks for suggestions
+    Agent {
+        #[command(subcommand)]
+        command: agent::AgentCommand,
+    },
     /// Back up or restore the catalog encryption key
     Key {
         #[command(subcommand)]
@@ -105,6 +115,17 @@ pub struct RecordArgs {
     #[arg(long)]
     pub live_transcription: bool,
 }
+
+/// A failure the command has already explained, so only the exit code is left.
+#[derive(Debug)]
+pub struct Reported;
+
+impl std::fmt::Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The command failed")
+    }
+}
+impl std::error::Error for Reported {}
 
 pub fn parse_duration(value: &str) -> Result<Duration, String> {
     let invalid =

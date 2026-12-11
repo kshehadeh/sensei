@@ -44,6 +44,12 @@ jobs:
       - name: Install CMake on macOS
         if: runner.os == 'macOS'
         run: brew install cmake
+      # Git Bash's own Perl lacks modules that building OpenSSL needs.
+      - name: Use the full Perl on Windows
+        if: runner.os == 'Windows'
+        run: |
+          test -x C:/Strawberry/perl/bin/perl.exe
+          echo 'OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe' >> "$GITHUB_ENV"
       - name: Verify full Xcode is selected
         if: runner.os == 'macOS'
         run: xcodebuild -version
