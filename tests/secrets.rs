@@ -77,7 +77,27 @@ impl World {
     }
 
     fn config(&self) -> Value {
-        serde_json::from_slice(&fs::read(self.path("secrets.json")).unwrap()).unwrap()
+        let catalog =
+            sensei::catalog::Catalog::open_with_test_key(&self.path("sensei.db")).unwrap();
+        let stored = catalog.read_connections("secrets").unwrap();
+        let preferences = catalog.preferences("secrets").unwrap();
+        let mut connections = serde_json::Map::new();
+        for (id, connection) in stored.connections {
+            let settings = connection
+                .settings
+                .into_iter()
+                .map(|(key, value)| (key, Value::String(value)))
+                .collect::<serde_json::Map<_, _>>();
+            connections.insert(
+                id,
+                json!({"provider": connection.provider, "settings": settings}),
+            );
+        }
+        json!({
+            "default": stored.default_id,
+            "connections": connections,
+            "renameGuidance": preferences.get("rename_guidance").cloned().unwrap_or_default(),
+        })
     }
 
     /// Run `sensei secrets`, answering prompts when `input` is given.
@@ -88,7 +108,7 @@ impl World {
             .args(args)
             .current_dir(self.path("home"))
             .env("HOME", self.path("home"))
-            .env("SENSEI_SECRETS_CONFIG", self.path("secrets.json"))
+            .env("SENSEI_CATALOG", self.path("sensei.db"))
             .env("SENSEI_SECRETS_OP_BIN", &self.op)
             .env("SENSEI_CONFIG", self.path("config.toml"))
             .env("STORE_CONFIG", self.path("store.json"))
@@ -218,7 +238,7 @@ fn explains_a_wait_for_approval() {
     world.ok(&["setup", "--vault", "Shared"]);
     let mut child = Command::new(env!("CARGO_BIN_EXE_sensei"))
         .args(["secrets", "status"])
-        .env("SENSEI_SECRETS_CONFIG", world.path("secrets.json"))
+        .env("SENSEI_CATALOG", world.path("sensei.db"))
         .env("SENSEI_SECRETS_OP_BIN", &world.op)
         .env("FAKEOP_WAIT", "1")
         .stdin(Stdio::null())
@@ -268,9 +288,17 @@ fn imports_store_settings() {
     assert!(accepted.ok, "{}", accepted.stderr);
     assert!(accepted.stderr.contains("work: 1Password vault \"Shared\""));
     // The agent is a general setting, so it is not kept with the secrets ones.
-    let mut expected = store;
-    expected.as_object_mut().unwrap().remove("agent");
-    assert_eq!(world.config(), expected);
+    let saved = world.config();
+    assert_eq!(saved["default"], "work");
+    assert_eq!(saved["renameGuidance"], "kebab-case");
+    assert_eq!(
+        saved["connections"]["work"]["settings"]["vault_id"],
+        "vshared"
+    );
+    assert_eq!(
+        saved["connections"]["home"]["settings"]["vault_name"],
+        "Private"
+    );
     let settings = fs::read_to_string(world.path("config.toml")).unwrap();
     assert_eq!(settings, "[agent]\nname = \"claude\"\n");
     assert!(world.ok(&["status"]).contains("Secrets are ready."));
@@ -775,7 +803,7 @@ fn interrupting_a_pull_removes_partial_content() {
     let child = Command::new(env!("CARGO_BIN_EXE_sensei"))
         .args(["secrets", "pull", "file", "--to"])
         .arg(world.home("out"))
-        .env("SENSEI_SECRETS_CONFIG", world.path("secrets.json"))
+        .env("SENSEI_CATALOG", world.path("sensei.db"))
         .env("SENSEI_SECRETS_OP_BIN", &world.op)
         .env("FAKEOP_WAIT_DOWNLOAD", "1")
         .stdin(Stdio::null())

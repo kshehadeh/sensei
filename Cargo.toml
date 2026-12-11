@@ -3,7 +3,7 @@ name = "sensei"
 version = "0.4.0"
 edition = "2024"
 rust-version = "1.87"
-description = "Record audio on macOS, use files and text stored in 1Password, and keep markdown notes in Notes"
+description = "Record audio on macOS, use files and text stored in 1Password, and keep markdown notes in Notion"
 
 [dependencies]
 anyhow = "1"

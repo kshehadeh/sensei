@@ -4,9 +4,12 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
 
+mod connections;
 mod encryption;
 
-const SCHEMA_VERSION: i64 = 3;
+pub use connections::{StoredConnection, StoredConnections};
+
+const SCHEMA_VERSION: i64 = 4;
 
 pub struct Catalog(Connection);
 
@@ -26,7 +29,28 @@ pub struct Recording {
 
 impl Catalog {
     pub fn open_default() -> Result<Self> {
-        Self::open(&crate::paths::sensei_dir()?.join("sensei.db"))
+        if let Some(path) = std::env::var_os("SENSEI_CATALOG").filter(|path| !path.is_empty()) {
+            return Self::open_with_test_key(Path::new(&path));
+        }
+        Self::open(&Self::default_path()?)
+    }
+
+    /// The catalog file, unless `SENSEI_CATALOG` points tests at another one.
+    pub fn default_path() -> Result<PathBuf> {
+        if let Some(path) = std::env::var_os("SENSEI_CATALOG").filter(|path| !path.is_empty()) {
+            return Ok(PathBuf::from(path));
+        }
+        Ok(crate::paths::sensei_dir()?.join("sensei.db"))
+    }
+
+    /// Open `path` with the fixed test key. `SENSEI_CATALOG` uses this so a
+    /// test never reads or writes the login keychain.
+    pub fn open_with_test_key(path: &Path) -> Result<Self> {
+        encryption::open(
+            path,
+            &path.with_extension("db.lock"),
+            |_| Ok([1; 32].into()),
+        )
     }
 
     pub fn open(path: &Path) -> Result<Self> {
@@ -43,11 +67,7 @@ impl Catalog {
 
     #[cfg(any(test, feature = "screenshots"))]
     pub(crate) fn open_for_tests(path: &Path) -> Result<Self> {
-        encryption::open(
-            path,
-            &path.with_extension("db.lock"),
-            |_| Ok([1; 32].into()),
-        )
+        Self::open_with_test_key(path)
     }
 
     fn from_connection(mut connection: Connection) -> Result<Self> {
@@ -98,6 +118,34 @@ impl Catalog {
                     PRIMARY KEY(recording_id, sequence)
                 );
                 PRAGMA user_version = 3;",
+            )?;
+        }
+        if version <= 3 {
+            transaction.execute_batch(
+                "CREATE TABLE config_connections (
+                    kind TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    is_default INTEGER NOT NULL CHECK(is_default IN (0, 1)),
+                    PRIMARY KEY(kind, id)
+                );
+                CREATE UNIQUE INDEX config_one_default
+                    ON config_connections(kind) WHERE is_default = 1;
+                CREATE TABLE config_connection_settings (
+                    kind TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY(kind, id, key),
+                    FOREIGN KEY(kind, id) REFERENCES config_connections(kind, id) ON DELETE CASCADE
+                );
+                CREATE TABLE config_preferences (
+                    kind TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY(kind, key)
+                );
+                PRAGMA user_version = 4;",
             )?;
         }
         transaction.commit()?;
@@ -425,7 +473,7 @@ mod tests {
         assert_eq!(catalog.list().unwrap()[0].status, "partial");
         assert_eq!(catalog.list().unwrap()[0].name.as_deref(), Some("Standup"));
         assert!(catalog.import(&dir.path().join("missing.wav")).is_err());
-        catalog.0.pragma_update(None, "user_version", 4).unwrap();
+        catalog.0.pragma_update(None, "user_version", 5).unwrap();
         assert!(Catalog::open_for_tests(&dir.path().join("sensei.db")).is_err());
     }
 
@@ -542,7 +590,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sensei.db");
         let legacy = Connection::open(&db).unwrap();
-        legacy.pragma_update(None, "user_version", 4).unwrap();
+        legacy.pragma_update(None, "user_version", 5).unwrap();
         drop(legacy);
         let original = std::fs::read(&db).unwrap();
 

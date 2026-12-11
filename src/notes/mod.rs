@@ -1,9 +1,8 @@
 //! Markdown notes kept in a note-taking app. Sensei does not store the text.
 
-mod apple;
 mod commands;
 pub mod config;
-mod html;
+mod notion;
 pub mod provider;
 
 pub use commands::run;

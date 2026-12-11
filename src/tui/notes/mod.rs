@@ -42,7 +42,7 @@ struct Book {
 type Connect = fn(Option<&str>) -> Result<Option<Book>>;
 
 fn connect(id: Option<&str>) -> Result<Option<Book>> {
-    let loaded = config::Config::load(&config::path()?)?;
+    let loaded = config::Config::open()?;
     if loaded.connections.is_empty() {
         return Ok(None);
     }
@@ -333,7 +333,7 @@ impl NotesTab {
                 notes,
                 select,
             }) => self.saved(message, notes, select),
-            Ok(Done::Opened) => self.notify(Tone::Success, "Opened in Notes"),
+            Ok(Done::Opened) => self.notify(Tone::Success, "Opened the note"),
             Err(error) if error.is::<Cancelled>() => {
                 if matches!(self.state, State::Ready) {
                     self.notify(Tone::Info, "Canceled");
@@ -400,7 +400,7 @@ impl NotesTab {
             return;
         };
         if note.locked {
-            self.notify(Tone::Warning, "This note is locked in Notes");
+            self.notify(Tone::Warning, "This note is locked");
             return;
         }
         let id = note.id.clone();
@@ -1001,7 +1001,7 @@ impl NotesTab {
                 Line::styled("Notes are not set up", theme.title()),
                 Line::default(),
                 Line::styled(
-                    "Choose an account by running this in a terminal:",
+                    "Create a connection by running this in a terminal:",
                     theme.muted(),
                 ),
                 Line::raw("sensei notes setup"),
@@ -1023,7 +1023,7 @@ impl NotesTab {
                 Line::styled("No notes yet", theme.title()),
                 Line::default(),
                 Line::styled(
-                    "Notes you create here are kept in the Sensei folder. Others stay hidden.",
+                    "Notes you create here stay in the database Sensei manages. Others stay hidden.",
                     theme.muted(),
                 ),
                 Line::default(),
@@ -1175,7 +1175,7 @@ fn detail_lines(note: &Summary, location: &str, columns: usize) -> Vec<Line<'sta
         lines.push(field(
             "Access",
             LABEL_WIDTH,
-            vec![Span::styled("Locked in Notes", theme.warning())],
+            vec![Span::styled("Locked", theme.warning())],
         ));
     }
     lines.push(Line::default());
@@ -1252,7 +1252,7 @@ fn help_lines() -> Vec<Line<'static>> {
         row("n", "Create a note"),
         row("e", "Edit the selected note"),
         row("^S", "Save the note you are editing"),
-        row("o", "Open the note in Notes"),
+        row("o", "Open the note in the browser"),
         row("d  Delete", "Delete, after confirming with y"),
         Line::default(),
         heading("List", None),

@@ -14,7 +14,7 @@ export const metadata: Metadata = {
     template: "%s — sensei",
   },
   description:
-    "Sensei records macOS audio into a WAV, keeps files and text in 1Password, and keeps markdown notes in the Notes app.",
+    "Sensei records macOS audio into a WAV, keeps files and text in 1Password, and keeps markdown notes in Notion.",
 };
 
 export const viewport: Viewport = {

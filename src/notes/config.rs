@@ -1,18 +1,39 @@
-//! The note connections this computer uses, saved in
-//! `~/.config/sensei/notes.json`. It holds the account and folder names only.
-//! The notes themselves stay in the note-taking app.
+//! The note connections this computer uses. They live in the Sensei catalog
+//! as identifiers only. The notes themselves stay in the note-taking app.
+//!
+//! An existing `notes.json` is imported the first time Sensei opens it, then
+//! renamed to `notes.json.imported` and never read again.
 
 use super::provider::Settings;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
 };
 
 const VERSION: u32 = 1;
+fn parse_legacy(
+    bytes: &[u8],
+) -> Result<(
+    crate::catalog::StoredConnections,
+    std::collections::BTreeMap<String, String>,
+)> {
+    let config = parse_bytes(bytes, "notes.json")?;
+    Ok((config.stored(), std::collections::BTreeMap::new()))
+}
+
+fn parse_bytes(data: &[u8], label: &str) -> Result<Config> {
+    let config: Config =
+        serde_json::from_slice(data).with_context(|| format!("Cannot parse {label}"))?;
+    ensure!(
+        config.version <= VERSION,
+        "{label} was written by a newer version"
+    );
+    Ok(config)
+}
+
 const NOT_CONFIGURED: &str = "Notes are not set up. Run `sensei notes setup`";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,16 +51,71 @@ pub struct Config {
     pub connections: BTreeMap<String, Connection>,
 }
 
-/// `~/.config/sensei/notes.json`, unless `SENSEI_NOTES_CONFIG` is set.
-pub fn path() -> Result<PathBuf> {
-    match std::env::var_os("SENSEI_NOTES_CONFIG").filter(|value| !value.is_empty()) {
-        Some(path) => Ok(path.into()),
-        None => Ok(crate::paths::sensei_dir()?.join("notes.json")),
-    }
+/// `notes.json` beside the catalog. Read once, on the first open.
+fn legacy_path() -> Result<PathBuf> {
+    let catalog = crate::catalog::Catalog::default_path()?;
+    let directory = catalog
+        .parent()
+        .context("Sensei catalog path has no directory")?;
+    Ok(directory.join("notes.json"))
 }
 
 impl Config {
-    /// Read a configuration. A missing file is an empty configuration.
+    /// Read the saved connections, importing `notes.json` the first time.
+    pub fn open() -> Result<Self> {
+        let mut catalog = crate::catalog::Catalog::open_default()?;
+        catalog.import_file_once("notes", &legacy_path()?, parse_legacy)?;
+        Self::from_catalog(&catalog)
+    }
+
+    /// Write the connections. The import marker stays set.
+    pub fn save(&self) -> Result<()> {
+        let mut catalog = crate::catalog::Catalog::open_default()?;
+        catalog.import_file_once("notes", &legacy_path()?, parse_legacy)?;
+        catalog.write_settings("notes", &self.stored(), &std::collections::BTreeMap::new())
+    }
+
+    fn from_catalog(catalog: &crate::catalog::Catalog) -> Result<Self> {
+        let stored = catalog.read_connections("notes")?;
+        Ok(Self {
+            version: VERSION,
+            default: stored.default_id,
+            connections: stored
+                .connections
+                .into_iter()
+                .map(|(id, connection)| {
+                    (
+                        id,
+                        Connection {
+                            provider: connection.provider,
+                            settings: connection.settings,
+                        },
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    fn stored(&self) -> crate::catalog::StoredConnections {
+        crate::catalog::StoredConnections {
+            default_id: self.default.clone(),
+            connections: self
+                .connections
+                .iter()
+                .map(|(id, connection)| {
+                    (
+                        id.clone(),
+                        crate::catalog::StoredConnection {
+                            provider: connection.provider.clone(),
+                            settings: connection.settings.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Read a JSON configuration. A missing file is empty.
     pub fn load(path: &Path) -> Result<Self> {
         let data = match fs::read(path) {
             Ok(data) => data,
@@ -48,31 +124,7 @@ impl Config {
                 return Err(error).with_context(|| format!("Cannot read {}", path.display()));
             }
         };
-        let config: Self = serde_json::from_slice(&data)
-            .with_context(|| format!("Cannot parse {}", path.display()))?;
-        ensure!(
-            config.version <= VERSION,
-            "{} was written by a newer version",
-            path.display()
-        );
-        Ok(config)
-    }
-
-    /// Replace the file in one step, readable only by the user.
-    pub fn save(&mut self, path: &Path) -> Result<()> {
-        self.version = VERSION;
-        let directory = path.parent().context("Invalid configuration path")?;
-        let write = || -> Result<()> {
-            fs::create_dir_all(directory)?;
-            let mut file = tempfile::Builder::new()
-                .prefix(".notes-")
-                .tempfile_in(directory)?;
-            serde_json::to_writer_pretty(&mut file, self)?;
-            file.write_all(b"\n")?;
-            file.persist(path)?;
-            Ok(())
-        };
-        write().with_context(|| format!("Cannot save {}", path.display()))
+        parse_bytes(&data, &path.display().to_string())
     }
 
     fn ids(&self) -> String {
@@ -148,15 +200,15 @@ impl Config {
         Ok(())
     }
 
-    /// An unused id derived from an account name.
-    pub fn suggest_id(&self, account: &str) -> String {
-        let words: Vec<String> = account
+    /// An unused id derived from a name.
+    pub fn suggest_id(&self, name: &str) -> String {
+        let words: Vec<String> = name
             .split(|ch: char| !ch.is_ascii_alphanumeric())
             .filter(|word| !word.is_empty())
             .map(str::to_ascii_lowercase)
             .collect();
         let base = if words.is_empty() {
-            "notes".into()
+            "notion".into()
         } else {
             words.join("-")
         };
@@ -222,14 +274,16 @@ mod tests {
         assert_eq!(config.suggest_id("On My Mac"), "on-my-mac-2");
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dir/notes.json");
-        config.save(&path).unwrap();
-        assert_eq!(Config::load(&path).unwrap(), config);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
+        let mut catalog =
+            crate::catalog::Catalog::open_with_test_key(&dir.path().join("sensei.db")).unwrap();
+        catalog
+            .write_settings(
+                "notes",
+                &config.stored(),
+                &std::collections::BTreeMap::new(),
+            )
+            .unwrap();
+        config.version = VERSION;
+        assert_eq!(Config::from_catalog(&catalog).unwrap(), config);
     }
 }

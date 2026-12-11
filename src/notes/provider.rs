@@ -7,6 +7,7 @@ use crate::{console::Console, process::Control};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
+use zeroize::Zeroizing;
 
 /// Identifiers that locate the notes. They never include note text.
 pub type Settings = BTreeMap<String, String>;
@@ -88,6 +89,8 @@ pub trait SetupUi {
     /// Ask for one of `options`, returning its index.
     fn choose(&mut self, prompt: &str, options: &[String]) -> Result<usize>;
     fn info(&mut self, text: &str);
+    /// Read a token. A terminal hides the input.
+    fn secret(&mut self, prompt: &str) -> Result<Zeroizing<String>>;
 }
 
 impl SetupUi for Console {
@@ -97,12 +100,18 @@ impl SetupUi for Console {
     fn info(&mut self, text: &str) {
         Console::info(self, text);
     }
+    fn secret(&mut self, prompt: &str) -> Result<Zeroizing<String>> {
+        Console::read_text(self, prompt)
+    }
 }
 
 /// Setup answers already given on the command line.
 #[derive(Clone, Debug, Default)]
 pub struct Preset {
-    pub account: Option<String>,
+    /// Notion page that will hold the Sensei database.
+    pub parent: Option<String>,
+    /// Connection id the token is stored under.
+    pub connection_id: String,
 }
 
 /// A supported note-taking app.
@@ -114,11 +123,13 @@ pub struct Definition {
     /// Choose and verify a collection of notes, returning the settings to save.
     pub setup: fn(&mut dyn SetupUi, &Preset, Control) -> Result<Settings>,
     pub open: fn(&Settings, Control) -> Result<Box<dyn Provider>>,
-    /// Describe where the notes are, such as `Notes folder "Sensei" in "iCloud"`.
+    /// Describe where the notes are, such as `Notion database "Sensei"`.
     pub describe: fn(&Settings) -> String,
+    /// Forget a secret stored for this connection. The notes are not changed.
+    pub forget: fn(&str),
 }
 
-pub const PROVIDERS: &[Definition] = &[super::apple::DEFINITION];
+pub const PROVIDERS: &[Definition] = &[super::notion::DEFINITION];
 
 pub fn lookup(name: &str) -> Option<&'static Definition> {
     PROVIDERS.iter().find(|definition| definition.name == name)

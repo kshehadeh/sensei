@@ -12,12 +12,12 @@ pub struct NotesArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum NotesCommand {
-    /// Choose the Notes account for this computer
+    /// Choose where this computer keeps its notes
     Setup {
         #[command(flatten)]
         connect: ConnectArgs,
     },
-    /// Check settings and access to Notes without changing anything
+    /// Check settings and access without changing anything
     Status,
     /// List notes Sensei manages, without reading their text
     List {
@@ -61,7 +61,7 @@ pub enum NotesCommand {
         #[arg(long)]
         id: Option<String>,
     },
-    /// Open a note in the Notes app
+    /// Open a note in the browser
     #[command(group(ArgGroup::new("item").required(true).args(["name", "id"])))]
     Open {
         /// Exact title of the note
@@ -91,13 +91,13 @@ pub enum ConnectionCommand {
 
 #[derive(Debug, Default, Args)]
 pub struct ConnectArgs {
-    /// Short id for the connection (default: derived from the account name)
+    /// Short id for the connection (default: notion)
     #[arg(long = "as", value_name = "ID")]
     pub id: Option<String>,
-    /// Note taker (available: notes)
+    /// Note taker (available: notion)
     #[arg(long)]
     pub provider: Option<String>,
-    /// Notes account, such as iCloud or "On My Mac"
+    /// Notion page id that will hold the Sensei database
     #[arg(long)]
-    pub account: Option<String>,
+    pub parent: Option<String>,
 }

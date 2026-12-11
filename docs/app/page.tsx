@@ -16,7 +16,7 @@ export default function Home() {
       </pre>
       <p className="tagline">
         Record what you hear on your Mac, keep files and text in a vault your other computers can pull
-        from, and keep markdown notes in Notes.
+        from, and keep markdown notes in Notion.
       </p>
 
       <section id="what">
@@ -27,8 +27,8 @@ export default function Home() {
           WAV, and can transcribe it on your Mac. <a href="/secrets">Secrets</a> keeps files, folders, and
           text in 1Password so another computer with the same vault can use them. It is a port of{" "}
           <a href="https://github.com/kshehadeh/store">store</a>, and the two tools share items.{" "}
-          <a href="/notes">Notes</a> keeps markdown notes in the Notes app and shows only the ones in its
-          Sensei folder.
+          <a href="/notes">Notes</a> keeps markdown notes in Notion and shows only the ones in its Sensei
+          database.
         </p>
         <p>Run <code>sensei</code> with no arguments to open the workspace. Tab moves between the three.</p>
       </section>
@@ -63,8 +63,8 @@ export default function Home() {
           <a href="/notes">notes</a>
         </h3>
         <p>
-          Read and write markdown notes that stay in the Notes app. Sensei lists only the notes in the
-          folder it manages. macOS.
+          Read and write markdown notes that stay in Notion. Sensei lists only the notes in the database
+          it manages. macOS, Linux, and Windows.
         </p>
       </section>
 
@@ -73,8 +73,8 @@ export default function Home() {
         <p>
           Recording needs macOS 15 or newer. Secrets needs the{" "}
           <a href="https://developer.1password.com/docs/cli/get-started/">1Password CLI</a> (<code>op</code>)
-          and works on macOS and Linux. Notes needs the Notes app on macOS. Windows builds include secrets
-          and the recording library, and cannot capture audio or use Notes yet.
+          and works on macOS and Linux. Notes needs a Notion integration. Windows builds include secrets,
+          notes, and the recording library, and cannot capture audio.
         </p>
 
         <h3>Homebrew (recommended)</h3>

@@ -9,11 +9,11 @@ A Rust CLI and full-screen terminal workspace with three features:
   service, or virtual audio driver is required.
 - **[Secrets](#secrets)** keeps files, folders, and text in 1Password, so your other
   computers can use them.
-- **[Notes](#notes)** keeps markdown notes in the Notes app. Sensei does not
-  store the text, and it only shows notes in the folder it manages.
+- **[Notes](#notes)** keeps markdown notes in Notion. Sensei does not store
+  the text, and it only shows notes in the database it manages.
 
-Recording works on macOS only. Secrets works on macOS and Linux, and is built but
-less tested on Windows. Notes talks to the Notes app, so it works on macOS only.
+Recording works on macOS only. Secrets and notes work on macOS and Linux, and are
+built but less tested on Windows.
 
 ## Requirements
 
@@ -29,8 +29,8 @@ To use secrets:
 
 To use notes:
 
-- macOS, with the Notes app. The first time, allow your terminal to control
-  Notes under System Settings > Privacy & Security > Automation.
+- A Notion internal integration token, and a page you have shared with that
+  integration. Setup creates a database named `Sensei` under that page.
 
 To build:
 
@@ -230,8 +230,16 @@ Feature-owned tables use the CLI command name as their prefix:
 text key/value pairs, unique per recording. `record_transcript_segments` stores
 timestamped text by recording. Future features should use their own
 command prefix. Schema changes are versioned and applied transactionally.
-Schema v2 adds an optional display name; v3 adds transcripts. Both preserve
-existing recordings and metadata.
+Schema v2 adds an optional display name; v3 adds transcripts. Schema v4 adds
+`config_connections`, `config_connection_settings`, and `config_preferences`
+for notes and secrets. Existing recordings, metadata, and transcripts stay.
+
+New Sensei settings go in this database. A new connection kind reuses the
+connection tables. A plain setting uses `config_preferences`. A new shape gets
+its own table in the same file on the next schema version. Tokens and other
+secrets stay in the system credential store, and the database keeps only an
+identifier. Do not add a new JSON or TOML file, and do not add a new key to
+`config.toml`. That file still holds `recordings_dir` and the coding agent.
 
 #### Back up or move the catalog key
 
@@ -430,20 +438,25 @@ Any item in the vault with a tag under `store/` is listed, whoever created it.
 `project` matches `project/api` but not `projectile`. Repeated tags must all
 match. Automatic tags can be used too, such as `--tag meta/type/folder`.
 
-Connections are saved in `~/.config/sensei/secrets.json`, readable only by you.
-It holds account and vault identifiers, never passwords or tokens. An import
-copies `store`'s settings once, including its coding agent if you have not chosen one; later changes in either tool are not shared.
+Connections are saved in the encrypted catalog. It holds account and vault
+identifiers, never passwords or tokens. An existing `~/.config/sensei/secrets.json`
+is imported the first time Sensei opens secrets, then renamed to
+`secrets.json.imported` and left unread. An import from `store` copies that
+tool's settings once, including its coding agent if you have not chosen one;
+later changes in either tool are not shared.
 
-Set `SENSEI_SECRETS_OP_BIN` if `op` is not on your PATH, and
-`SENSEI_SECRETS_CONFIG` to keep the settings in a different file.
+Set `SENSEI_SECRETS_OP_BIN` if `op` is not on your PATH.
 
 ## Notes
 
-`sensei notes` keeps markdown notes in the Notes app on this Mac. Sensei does
-not store the text. It lists only the notes in a folder named `Sensei`, which
-it creates in the account you choose. Notes you keep anywhere else stay hidden.
-The Notes scripting interface has no separate tag field, and a markdown heading
-would become a tag, so the folder is the marker.
+`sensei notes` keeps markdown notes in Notion. Sensei does not store the text.
+Setup creates a database named `Sensei` under a page you share with an internal
+integration, and Sensei lists only the pages in that database. Pages anywhere
+else stay hidden. The title is the page's Name property. The body is Notion's
+markdown, read and written through Notion's markdown API.
+
+Create an internal integration at [notion.so/my-integrations](https://www.notion.so/my-integrations),
+copy its token, and share one page with the integration. Then:
 
 ```sh
 sensei notes setup
@@ -453,9 +466,16 @@ sensei notes show "Week review"
 sensei notes list
 ```
 
+The token is saved in the system credential store under the connection id.
+`SENSEI_NOTION_TOKEN` supplies it for one run and is not written to the
+credential store. The catalog stores the page, database, and data source ids.
+
+An existing `~/.config/sensei/notes.json` is imported the first time and renamed
+to `notes.json.imported`.
+
 ### Notes tab
 
-Run `sensei notes` (or press Tab in the workspace) to browse the folder. Notes
+Run `sensei notes` (or press Tab in the workspace) to browse the database. Notes
 are loaded when you first open the tab. The list shows titles only. The
 markdown is read when you open a note and forgotten when you close it.
 
@@ -466,38 +486,33 @@ markdown is read when you open a note and forgotten when you close it.
 | n | Create a note |
 | e | Edit the selected note |
 | Ctrl+S | Save the note you are editing. Enter adds a line |
-| o | Open the note in Notes |
-| d / Delete | Delete, after confirming with `y`. Notes keeps it in Recently Deleted for 30 days |
+| o | Open the note in the browser |
+| d / Delete | Delete, after confirming with `y`. Notion keeps it in Trash until you empty Trash |
 | / | Filter by words in the title |
 | r | Refresh |
 | Esc | Cancel what is running, clear the filter, or quit |
 
 Leaving while a note is being saved asks first, because stopping may or may not
 undo it. If a save fails, the editor comes back with what you entered. A note
-that changed in Notes since you opened it is not overwritten.
+that changed in Notion since you opened it is not overwritten.
 
 ### Commands
 
 | Command | What it does |
 | --- | --- |
-| `setup [--account A] [--as ID]` | Choose a Notes account and use its `Sensei` folder. |
-| `status` | Check settings and access. Its nonzero if something is wrong. |
+| `setup [--parent PAGE] [--as ID]` | Save a token and create the `Sensei` database under a page. |
+| `status` | Check settings and access. It exits nonzero if something is wrong. |
 | `list [--json]` | List managed notes. Never reads their text. |
 | `show NAME`, `show --id ID` | Print a note's markdown. |
 | `create --name N` | Create a note from markdown on standard input. |
 | `edit NAME [--title T]`, `edit --id ID` | Replace a note's markdown from standard input. |
-| `delete NAME`, `delete --id ID` | Delete a note after you type `yes`. |
-| `open NAME` | Open a note in the Notes app. |
-| `connection add`, `list`, `default ID`, `remove ID` | Manage several accounts. |
+| `delete NAME`, `delete --id ID` | Move a note to Trash after you type `yes`. |
+| `open NAME` | Open a note in the browser. |
+| `connection add`, `list`, `default ID`, `remove ID` | Manage several connections. Removing one forgets the token and leaves the Notion database in place. |
 
 Add `-c ID` to any command to use a connection other than the default. Two
 notes with the same title need `--id`. A locked note is listed, and its text
-stays in Notes until you unlock it there.
-
-Connections are saved in `~/.config/sensei/notes.json`, readable only by you.
-It holds the account and folder names, never the notes.
-
-Set `SENSEI_NOTES_CONFIG` to keep the settings in a different file.
+stays unread until it can be opened.
 
 ## Coding agent
 
@@ -548,9 +563,9 @@ display names, delete confirmation, Trash failures and active-file protection,
 capture cancellation and failure handling with controlled capture fixtures,
 quit/save races, and TUI layouts at multiple sizes. `tests/secrets.rs` runs the
 secrets commands against `examples/fakeop.rs`, a simulated 1Password CLI,
-`tests/notes.rs` runs the notes commands against `examples/fakenotes.rs`, a
-simulated Notes app, and `tests/agent.rs` uses `examples/fakeagent.rs`, so no
-test touches a real vault, the Notes app, or asks a real agent. Live terminal checks can use
+`tests/notes.rs` runs the notes commands against a local stand-in for the Notion
+API, and `tests/agent.rs` uses `examples/fakeagent.rs`, so no
+test touches a real vault, a Notion workspace, or asks a real agent. Live terminal checks can use
 a temporary `HOME` to avoid modifying the real catalog or scanning personal
 recordings.
 Live capture also needs manual permission and hardware checks:

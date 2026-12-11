@@ -16,7 +16,7 @@ use crate::{
     agent,
     secrets::{
         self, Cancelled, Control,
-        config::{self, Config, Connection},
+        config::{Config, Connection},
         host, labels,
         provider::{Detail, Field, Item, Provider},
         pull::{self, Content},
@@ -205,7 +205,7 @@ pub struct SecretsTab {
 }
 
 fn connect(id: Option<&str>) -> Result<Option<Connected>> {
-    let config = Config::load(&config::path()?)?;
+    let config = Config::open()?;
     if config.connections.is_empty() {
         return Ok(None);
     }
@@ -232,10 +232,9 @@ fn connect(id: Option<&str>) -> Result<Option<Connected>> {
 /// Change the saved settings. They are read again first, so that changes made
 /// by commands in the meantime are kept.
 fn update_config(change: impl FnOnce(&mut Config)) -> Result<()> {
-    let path = config::path()?;
-    let mut config = Config::load(&path)?;
+    let mut config = Config::open()?;
     change(&mut config);
-    config.save(&path)
+    config.save()
 }
 
 fn save_view(view: View) -> Result<()> {

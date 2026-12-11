@@ -1,7 +1,7 @@
 //! The `sensei notes` commands.
 
 use super::{
-    config::{self, Config, Connection},
+    config::{Config, Connection},
     definition, describe, open,
     provider::{self, Check, Note, PROVIDERS, Preset, Provider, Summary},
     sort,
@@ -82,7 +82,7 @@ struct Session {
 
 impl Session {
     fn open(id: Option<&str>) -> Result<Self> {
-        let config = Config::load(&config::path()?)?;
+        let config = Config::open()?;
         let (id, connection) = config.select(id)?;
         let mut location = describe(connection);
         if config.connections.len() > 1 {
@@ -99,10 +99,9 @@ impl Session {
 }
 
 fn update_config(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<Config> {
-    let path = config::path()?;
-    let mut config = Config::load(&path)?;
+    let mut config = Config::open()?;
     change(&mut config)?;
-    config.save(&path)?;
+    config.save()?;
     Ok(config)
 }
 
@@ -127,23 +126,26 @@ fn add_connection(console: &mut Console, args: ConnectArgs) -> Result<()> {
             &PROVIDERS[console.choose("Select a note taker", &names)?]
         }
     };
+    let id = {
+        let config = Config::open()?;
+        args.id
+            .clone()
+            .unwrap_or_else(|| config.suggest_id("notion"))
+    };
     let preset = Preset {
-        account: args.account,
+        parent: args.parent,
+        connection_id: id.clone(),
     };
     let connection = Connection {
         provider: definition.name.into(),
         settings: (definition.setup)(console, &preset, patient(definition.display_name))?,
     };
     let location = describe(&connection);
-    let mut id = String::new();
-    let config = update_config(|config| {
-        let account = connection.settings.get("account");
-        id = args
-            .id
-            .clone()
-            .unwrap_or_else(|| config.suggest_id(account.map_or("", String::as_str)));
-        config.add(&id, connection)
-    })?;
+    let saved = update_config(|config| config.add(&id, connection));
+    if saved.is_err() {
+        (definition.forget)(&id);
+    }
+    let config = saved?;
     println!("Saved connection {id:?} for {}.", printable(&location));
     if config.default != id {
         println!(
@@ -156,7 +158,7 @@ fn add_connection(console: &mut Console, args: ConnectArgs) -> Result<()> {
 }
 
 fn list_connections() -> Result<()> {
-    let config = Config::load(&config::path()?)?;
+    let config = Config::open()?;
     ensure!(
         !config.connections.is_empty(),
         "Notes are not set up. Run `sensei notes setup`"
@@ -178,7 +180,14 @@ fn list_connections() -> Result<()> {
 }
 
 fn remove_connection(id: &str) -> Result<()> {
+    let existing = Config::open()?.connections.get(id).cloned();
     update_config(|config| config.remove(id))?;
+    if let Some(connection) = existing
+        .as_ref()
+        .and_then(|connection| definition(connection).ok())
+    {
+        (connection.forget)(id);
+    }
     println!("Forgot connection {id:?}. The notes were not changed.");
     Ok(())
 }
@@ -305,7 +314,7 @@ fn open_note(connection: Option<&str>, name: Option<&str>, id: Option<&str>) -> 
     let session = Session::open(connection)?;
     let note = find(&notes(&session)?, name, id)?;
     session.notes.show(&note.id)?;
-    println!("Opened {:?} in Notes.", note.title);
+    println!("Opened {:?} in the browser.", note.title);
     Ok(())
 }
 
@@ -326,7 +335,7 @@ fn edit(
     let markdown = read_markdown()?;
     let session = Session::open(connection)?;
     let note = find(&notes(&session)?, name, id)?;
-    ensure!(!note.locked, "This note is locked in Notes");
+    ensure!(!note.locked, "This note is locked");
     let title = title.unwrap_or(&note.title);
     session
         .notes
@@ -357,7 +366,7 @@ fn delete(connection: Option<&str>, name: Option<&str>, id: Option<String>) -> R
 }
 
 fn read(session: &Session, note: &Summary) -> Result<Note> {
-    ensure!(!note.locked, "This note is locked in Notes");
+    ensure!(!note.locked, "This note is locked");
     session.notes.read(&note.id)
 }
 

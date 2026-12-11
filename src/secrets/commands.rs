@@ -91,7 +91,7 @@ struct Session {
 
 impl Session {
     fn open(id: Option<&str>) -> Result<Self> {
-        let config = Config::load(&config::path()?)?;
+        let config = Config::open()?;
         let (id, connection) = config.select(id)?;
         let mut location = describe(connection);
         if config.connections.len() > 1 {
@@ -121,10 +121,9 @@ impl Session {
 }
 
 fn update_config(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<Config> {
-    let path = config::path()?;
-    let mut config = Config::load(&path)?;
+    let mut config = Config::open()?;
     change(&mut config)?;
-    config.save(&path)?;
+    config.save()?;
     Ok(config)
 }
 
@@ -143,7 +142,7 @@ fn setup(args: ConnectArgs, from_store: bool) -> Result<()> {
         return import(store);
     }
     let mut console = Console::new();
-    let unused = Config::load(&config::path()?)?.connections.is_empty();
+    let unused = Config::open()?.connections.is_empty();
     if unused && args.is_empty() && console.is_interactive() {
         match store_config() {
             Ok(Some(store)) => {
@@ -233,7 +232,7 @@ fn connection_rows(config: &Config) -> Vec<Vec<String>> {
 }
 
 fn list_connections() -> Result<()> {
-    let config = Config::load(&config::path()?)?;
+    let config = Config::open()?;
     anyhow::ensure!(!config.connections.is_empty(), config::NOT_CONFIGURED);
     print_table(&connection_rows(&config))
 }
@@ -275,7 +274,8 @@ fn status(connection: Option<&str>) -> Result<()> {
 /// Report every check up to the first that makes later ones meaningless.
 fn check(connection: Option<&str>, report: &mut dyn FnMut(Check)) {
     const CONFIGURATION: &str = "Configuration";
-    let opened = Session::open(connection).and_then(|session| Ok((session, config::path()?)));
+    let opened = Session::open(connection)
+        .and_then(|session| Ok((session, crate::catalog::Catalog::default_path()?)));
     let (session, path) = match opened {
         Ok(opened) => opened,
         Err(error) => {

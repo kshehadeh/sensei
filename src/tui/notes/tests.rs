@@ -171,7 +171,7 @@ fn tab() -> (Arc<Mutex<Memory>>, NotesTab) {
         Ok(Some(Book {
             provider: "Notes",
             deletion: "Notes keeps deleted notes in Recently Deleted for 30 days.",
-            location: "Notes folder \"Sensei\" in \"iCloud\"".into(),
+            location: "Notion database \"Sensei\"".into(),
             open,
         }))
     };
