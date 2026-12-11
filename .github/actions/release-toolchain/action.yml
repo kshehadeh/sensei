@@ -1,0 +1,55 @@
+name: Set up release builds
+description: Install the tools that build every release target, and restore compiled dependencies
+
+# Used by the CI snapshot and by releases. Both must build the same way for a
+# release to reuse what CI compiled.
+runs:
+  using: composite
+  steps:
+    - name: Set up Rust
+      id: rust
+      shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal
+        rustup default stable
+        echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+    - name: Install cross-compilers
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+      run: brew install cmake zig cargo-zigbuild mingw-w64
+    - name: Verify full Xcode is selected
+      shell: bash
+      run: xcodebuild -version
+    - name: Install GoReleaser
+      uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+      with:
+        distribution: goreleaser
+        version: v2.20.3
+        install-only: true
+    # Only a push to main saves this cache (see ci.yml). Caches from pull
+    # requests cannot be read here, so a release trusts nothing unmerged.
+    - name: Restore compiled dependencies
+      id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          target
+        key: release-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', '.goreleaser.yml') }}
+        restore-keys: |
+          release-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
+    # Keep only dependencies, so that Sensei itself is always compiled here.
+    - name: Discard cached builds of Sensei
+      shell: bash
+      run: |
+        for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnu; do
+          cargo clean --release --locked --package sensei --target "$target"
+        done
+outputs:
+  cache-hit:
+    description: Whether the cache matched exactly, so there is nothing new to save
+    value: ${{ steps.cache.outputs.cache-hit }}
+  cache-key:
+    description: The key to save the cache under
+    value: ${{ steps.cache.outputs.cache-primary-key }}

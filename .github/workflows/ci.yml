@@ -8,8 +8,10 @@ on:
 permissions:
   contents: read
 
+# A newer push replaces a pull request's run. Runs on main always finish,
+# because a release needs the result for its exact commit.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 defaults:
@@ -34,13 +36,10 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
-      - name: Set up Go for Task
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: stable
-          cache: false
       - name: Install Task
-        run: go install github.com/go-task/task/v3/cmd/task@v3.54.0
+        uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
+        with:
+          version: 3.54.0
       - name: Install CMake on macOS
         if: runner.os == 'macOS'
         run: brew install cmake
@@ -73,19 +72,16 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Set up Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - name: Install cross-compilers
-        run: brew install cmake zig cargo-zigbuild mingw-w64
-      - name: Verify full Xcode is selected
-        run: xcodebuild -version
-      - name: Install GoReleaser
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          distribution: goreleaser
-          version: v2.20.3
-          install-only: true
+      - name: Set up release builds
+        id: toolchain
+        uses: ./.github/actions/release-toolchain
       - name: Build unsigned release archives
         run: goreleaser release --snapshot --clean --skip=publish --timeout=45m
+      - name: Save compiled dependencies for releases
+        if: github.ref == 'refs/heads/main' && steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ steps.toolchain.outputs.cache-key }}

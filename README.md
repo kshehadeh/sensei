@@ -496,6 +496,12 @@ Live capture also needs manual permission and hardware checks:
 GitHub Actions runs formatting, Clippy, tests, and a release build on macOS,
 Linux, and Windows for pushes to `main` and pull requests. A separate macOS job
 builds all five release targets with GoReleaser, without signing or publishing.
+On `main` it also saves the compiled dependencies, which releases reuse. Sensei
+itself is always compiled fresh. Pull requests cannot write to that cache.
+
+A release waits for CI to pass on the tagged commit and stops if it fails, so it
+is quickest to tag once CI is green. After fixing or rerunning CI, rerun the
+release from its Actions page.
 
 Release tags (`vMAJOR.MINOR.PATCH`, on commits reachable from `main`) publish:
 
