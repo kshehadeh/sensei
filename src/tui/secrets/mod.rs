@@ -2,13 +2,13 @@
 
 mod batch;
 mod edit;
-mod job;
 mod picker;
 mod view;
 
 use super::{
     editor::TextField,
     feature::{Feature, QuitState},
+    job::{Job, Progress},
     theme::theme,
     widgets::{self, Hint, Notice, Tone, display_path, field, heading, printable, truncate, width},
 };
@@ -16,7 +16,7 @@ use crate::{
     agent,
     secrets::{
         self, Cancelled, Control,
-        config::{self, Config, Connection},
+        config::{Config, Connection},
         host, labels,
         provider::{Detail, Field, Item, Provider},
         pull::{self, Content},
@@ -29,8 +29,6 @@ use batch::Review;
 use chrono::{DateTime, Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edit::{Change, Changed, Edit, Step};
-pub(super) use job::WORKER_NAME;
-use job::{Job, Progress};
 use ratatui::{
     prelude::*,
     widgets::{
@@ -46,6 +44,7 @@ use std::{
 use view::{Grouping, Row, Sort, View};
 use zeroize::Zeroizing;
 
+pub(super) const WORKER_NAME: &str = "sensei-secrets";
 const SPLIT_MIN_WIDTH: u16 = 84;
 const LABEL_WIDTH: usize = 11;
 
@@ -205,7 +204,7 @@ pub struct SecretsTab {
 }
 
 fn connect(id: Option<&str>) -> Result<Option<Connected>> {
-    let config = Config::load(&config::path()?)?;
+    let config = Config::open()?;
     if config.connections.is_empty() {
         return Ok(None);
     }
@@ -232,10 +231,9 @@ fn connect(id: Option<&str>) -> Result<Option<Connected>> {
 /// Change the saved settings. They are read again first, so that changes made
 /// by commands in the meantime are kept.
 fn update_config(change: impl FnOnce(&mut Config)) -> Result<()> {
-    let path = config::path()?;
-    let mut config = Config::load(&path)?;
+    let mut config = Config::open()?;
     change(&mut config);
-    config.save(&path)
+    config.save()
 }
 
 fn save_view(view: View) -> Result<()> {
@@ -339,7 +337,7 @@ impl SecretsTab {
             return;
         };
         let open = vault.open.clone();
-        let job = Job::start(move |control, progress| {
+        let job = Job::start(WORKER_NAME, move |control, progress| {
             work(open(control.clone())?.as_ref(), control, progress)
         });
         self.running = Some(Running { label, job, kind });

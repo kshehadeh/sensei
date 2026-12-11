@@ -10,7 +10,8 @@ use serde::Deserialize;
 use std::{collections::BTreeMap, fmt, ops::Deref};
 use zeroize::Zeroizing;
 
-/// Identifiers that locate a vault. They never include credentials.
+/// A connection's saved settings. For a vault they are identifiers and never
+/// include credentials.
 pub type Settings = BTreeMap<String, String>;
 
 /// A value read from a vault. It is wiped when dropped and never printed by

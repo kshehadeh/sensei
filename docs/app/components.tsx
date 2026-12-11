@@ -71,6 +71,7 @@ const NAV = [
   ["home", "/"],
   ["recording", "/recording"],
   ["secrets", "/secrets"],
+  ["notes", "/notes"],
 ] as const;
 
 export function Shell({
@@ -78,7 +79,7 @@ export function Shell({
   title,
   children,
 }: {
-  current: "home" | "recording" | "secrets";
+  current: "home" | "recording" | "secrets" | "notes";
   title: string;
   children: ReactNode;
 }) {

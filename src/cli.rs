@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod notes;
 pub mod secrets;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -13,7 +14,7 @@ pub(crate) const VERSION: &str = match option_env!("SENSEI_VERSION") {
 #[command(
     name = "sensei",
     version = VERSION,
-    about = "Record audio and use stored secrets from the terminal"
+    about = "Record audio, use stored secrets, and keep notes from the terminal"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -30,6 +31,8 @@ pub enum Command {
     Devices,
     /// Use files and text stored in a password manager such as 1Password
     Secrets(secrets::SecretsArgs),
+    /// Keep markdown notes in Notion
+    Notes(notes::NotesArgs),
     /// Choose the coding agent that Sensei asks for suggestions
     Agent {
         #[command(subcommand)]

@@ -2,16 +2,18 @@
 
 Help and screenshots: [sensei.iwonderdesigns.com](https://sensei.iwonderdesigns.com).
 
-A Rust CLI and full-screen terminal workspace with two features:
+A Rust CLI and full-screen terminal workspace with three features:
 
 - **[Recording](#recording)** captures macOS system playback, microphone input, or
   both into one WAV file, and transcribes it on your Mac. No account, cloud
   service, or virtual audio driver is required.
 - **[Secrets](#secrets)** keeps files, folders, and text in 1Password, so your other
   computers can use them.
+- **[Notes](#notes)** keeps markdown notes in Notion. Sensei does not store
+  the text, and it only shows notes in the database it manages.
 
-Recording works on macOS only. Secrets works on macOS and Linux, and is built but
-less tested on Windows.
+Recording works on macOS only. Secrets and notes work on macOS and Linux, and are
+built but less tested on Windows.
 
 ## Requirements
 
@@ -24,6 +26,12 @@ To use secrets:
 
 - The [1Password CLI](https://developer.1password.com/docs/cli/get-started/) and an
   account it can sign in to.
+
+To use notes:
+
+- A Notion [internal integration token](https://developers.notion.com/guides/connections-and-tokens/internal-connections),
+  and a page you have shared with that integration. Setup creates a database
+  named `Sensei` under that page.
 
 To build:
 
@@ -79,8 +87,8 @@ release without replacing the local build.
 ### Terminal workspace
 
 Run `sensei` (or `sensei tui`) in an interactive terminal to open the Ratatui
-workspace. The header shows the **Recording** and [**Secrets**](#secrets-tab)
-tabs and a live status: the library size, or a red `● REC` clock while capturing,
+workspace. The header shows the **Recording**, [**Secrets**](#secrets-tab), and
+[**Notes**](#notes-tab) tabs and a live status: the library size, or a red `● REC` clock while capturing,
 which stays visible on either tab.
 Recordings are listed on the left with their length and date; the selected
 recording's details and metadata are on the right. Below 84 columns the panes
@@ -223,8 +231,19 @@ Feature-owned tables use the CLI command name as their prefix:
 text key/value pairs, unique per recording. `record_transcript_segments` stores
 timestamped text by recording. Future features should use their own
 command prefix. Schema changes are versioned and applied transactionally.
-Schema v2 adds an optional display name; v3 adds transcripts. Both preserve
-existing recordings and metadata.
+Schema v2 adds an optional display name; v3 adds transcripts. Schema v4 adds
+`config_connections`, `config_connection_settings`, and `config_preferences`
+for notes and secrets. Existing recordings, metadata, and transcripts stay.
+
+New Sensei settings go in this database. A new connection kind reuses the
+connection tables. A plain setting uses `config_preferences`. A new shape gets
+its own table in the same file on the next schema version. The catalog
+encryption key stays in the system credential store. A Notion integration
+token is stored with its notes connection in this database. A secrets
+connection stores an identifier here; the 1Password credential stays in the
+system credential store. Do not add a new JSON or TOML file, and do not add a
+new key to `config.toml`. That file still holds `recordings_dir` and the
+coding agent.
 
 #### Back up or move the catalog key
 
@@ -423,12 +442,85 @@ Any item in the vault with a tag under `store/` is listed, whoever created it.
 `project` matches `project/api` but not `projectile`. Repeated tags must all
 match. Automatic tags can be used too, such as `--tag meta/type/folder`.
 
-Connections are saved in `~/.config/sensei/secrets.json`, readable only by you.
-It holds account and vault identifiers, never passwords or tokens. An import
-copies `store`'s settings once, including its coding agent if you have not chosen one; later changes in either tool are not shared.
+Connections are saved in the encrypted catalog. It holds account and vault
+identifiers, never passwords or tokens. An existing `~/.config/sensei/secrets.json`
+is imported the first time Sensei opens secrets, then renamed to
+`secrets.json.imported` and left unread. An import from `store` copies that
+tool's settings once, including its coding agent if you have not chosen one;
+later changes in either tool are not shared.
 
-Set `SENSEI_SECRETS_OP_BIN` if `op` is not on your PATH, and
-`SENSEI_SECRETS_CONFIG` to keep the settings in a different file.
+Set `SENSEI_SECRETS_OP_BIN` if `op` is not on your PATH.
+
+## Notes
+
+`sensei notes` keeps markdown notes in Notion. Sensei does not store the text.
+Setup creates a database named `Sensei` under a page you share with an internal
+integration, and Sensei lists only the pages in that database. Pages anywhere
+else stay hidden. The title is the page's Name property. The body is Notion's
+markdown, read and written through Notion's markdown API.
+
+Follow [Notion's instructions](https://developers.notion.com/guides/connections-and-tokens/internal-connections)
+to create an internal integration and copy its token, then share one page with
+the integration. Setup asks for the token in the terminal: Enter submits it,
+Ctrl+T shows it, and Esc cancels. Then:
+
+```sh
+sensei notes setup
+sensei notes status
+pbpaste | sensei notes create --name "Week review"
+sensei notes show "Week review"
+sensei notes list
+```
+
+The token is saved in the encrypted catalog with the connection, even when no
+page has been shared yet. Share a page with the integration and run
+`sensei notes setup` again; that run uses the saved token.
+`SENSEI_NOTION_TOKEN` supplies it for one run and is not written. The catalog
+key stays in the system credential store. The catalog also stores the page,
+database, and data source ids. Note text is never stored.
+
+An existing `~/.config/sensei/notes.json` is imported the first time and renamed
+to `notes.json.imported`.
+
+### Notes tab
+
+Run `sensei notes` (or press Tab in the workspace) to browse the database. Notes
+are loaded when you first open the tab. The list shows titles only. The
+markdown is read when you open a note and forgotten when you close it.
+
+| Key | Action |
+| --- | --- |
+| Enter | Read the selected note |
+| c | Copy the markdown while reading it |
+| n | Create a note |
+| e | Edit the selected note |
+| Ctrl+S | Save the note you are editing. Enter adds a line |
+| o | Open the note in the browser |
+| d / Delete | Delete, after confirming with `y`. Notion keeps it in Trash until you empty Trash |
+| / | Filter by words in the title |
+| r | Refresh |
+| Esc | Cancel what is running, clear the filter, or quit |
+
+Leaving while a note is being saved asks first, because stopping may or may not
+undo it. If a save fails, the editor comes back with what you entered. A note
+that changed in Notion since you opened it is not overwritten.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `setup [--parent PAGE] [--as ID]` | Save a token and create the `Sensei` database under a page. For a connection that already has its database, it replaces the token and keeps the notes. |
+| `status` | Check settings and access. It exits nonzero if something is wrong. |
+| `list [--json]` | List managed notes. Never reads their text. |
+| `show NAME`, `show --id ID` | Print a note's markdown. |
+| `create --name N` | Create a note from markdown on standard input. |
+| `edit NAME [--title T]`, `edit --id ID` | Replace a note's markdown from standard input. |
+| `delete NAME`, `delete --id ID` | Move a note to Trash after you type `yes`. |
+| `open NAME` | Open a note in the browser. |
+| `connection add`, `list`, `default ID`, `remove ID` | Manage several connections. Removing one forgets the token and leaves the Notion database in place. |
+
+Add `-c ID` to any command to use a connection other than the default. Two
+notes with the same title need `--id`.
 
 ## Coding agent
 
@@ -478,9 +570,10 @@ They also cover catalog persistence and v1 migration, discovery/import, metadata
 display names, delete confirmation, Trash failures and active-file protection,
 capture cancellation and failure handling with controlled capture fixtures,
 quit/save races, and TUI layouts at multiple sizes. `tests/secrets.rs` runs the
-secrets commands against `examples/fakeop.rs`, a simulated 1Password CLI, and
-`tests/agent.rs` uses `examples/fakeagent.rs`, so no test touches a real vault or
-asks a real agent. Live terminal checks can use
+secrets commands against `examples/fakeop.rs`, a simulated 1Password CLI,
+`tests/notes.rs` runs the notes commands against a local stand-in for the Notion
+API, and `tests/agent.rs` uses `examples/fakeagent.rs`, so no
+test touches a real vault, a Notion workspace, or asks a real agent. Live terminal checks can use
 a temporary `HOME` to avoid modifying the real catalog or scanning personal
 recordings.
 Live capture also needs manual permission and hardware checks:
@@ -513,7 +606,7 @@ Release tags (`vMAJOR.MINOR.PATCH`, on commits reachable from `main`) publish:
 | Linux | x86-64, ARM64 | `.tar.gz` |
 | Windows | x86-64 | `.zip` |
 
-Linux and Windows binaries support secrets and the recording library but **cannot record audio yet**.
+Linux and Windows binaries support secrets, notes, and the recording library, but **cannot record audio**.
 macOS binaries are Developer ID signed and notarized using the same
 GoReleaser/Quill approach as store, with a microphone entitlement. Releases
 include `checksums.txt` and update the `sensei` cask in `kshehadeh/homebrew-tap`.

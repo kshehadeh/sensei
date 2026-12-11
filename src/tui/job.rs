@@ -1,4 +1,4 @@
-//! Runs one vault operation at a time away from the drawing loop.
+//! Runs one tab operation at a time away from the drawing loop.
 
 use crate::process::Control;
 use anyhow::{Result, anyhow};
@@ -11,8 +11,6 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
-
-pub(in crate::tui) const WORKER_NAME: &str = "sensei-secrets";
 
 /// Describes the step an operation is on.
 #[derive(Clone, Default)]
@@ -41,7 +39,12 @@ pub struct Job<T> {
 }
 
 impl<T: Send + 'static> Job<T> {
-    pub fn start(work: impl FnOnce(&Control, &Progress) -> Result<T> + Send + 'static) -> Self {
+    /// Run `work` on a thread named `worker`. The workspace's panic hook
+    /// recognizes the name, so the worker's own panic report stays inside it.
+    pub fn start(
+        worker: &'static str,
+        work: impl FnOnce(&Control, &Progress) -> Result<T> + Send + 'static,
+    ) -> Self {
         let progress = Progress::default();
         let worker_progress = progress.clone();
         let slow = progress.waiting.clone();
@@ -49,14 +52,14 @@ impl<T: Send + 'static> Job<T> {
         let worker_control = control.clone();
         let (sender, receiver) = mpsc::channel();
         let thread = thread::Builder::new()
-            .name(WORKER_NAME.into())
+            .name(worker.into())
             .spawn(move || {
                 let result =
                     catch_unwind(AssertUnwindSafe(|| work(&worker_control, &worker_progress)))
                         .unwrap_or_else(|_| Err(anyhow!("The operation stopped unexpectedly")));
                 let _ = sender.send(result);
             })
-            .expect("Cannot start the secrets worker");
+            .unwrap_or_else(|error| panic!("Cannot start {worker}: {error}"));
         Self {
             receiver,
             control,
@@ -77,7 +80,8 @@ impl<T: Send + 'static> Job<T> {
 }
 
 impl<T> Job<T> {
-    /// Whether the provider is taking long enough to be asking for approval.
+    /// Whether the operation has taken long enough to tell the user, such as
+    /// while a provider waits for approval.
     pub fn is_waiting(&self) -> bool {
         self.progress.waiting.load(Ordering::Relaxed)
     }

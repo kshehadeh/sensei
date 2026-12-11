@@ -10,11 +10,11 @@ const mono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: {
-    default: "sensei — record audio and use stored secrets",
+    default: "sensei — record audio, use stored secrets, and keep notes",
     template: "%s — sensei",
   },
   description:
-    "Sensei records macOS audio into a WAV and keeps files, folders, and text in 1Password so your other computers can use them.",
+    "Sensei records macOS audio into a WAV, keeps files and text in 1Password, and keeps markdown notes in Notion.",
 };
 
 export const viewport: Viewport = {

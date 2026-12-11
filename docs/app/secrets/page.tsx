@@ -65,9 +65,9 @@ export default function SecretsPage() {
       />
       <p>
         1Password may ask you to approve access the first time, in a window that can open behind others.
-        Sensei waits, and says so after a moment. Connections are saved in{" "}
-        <code>~/.config/sensei/secrets.json</code>, readable only by you. It holds account and vault
-        identifiers, never passwords or tokens.
+        Sensei waits, and says so after a moment. Connections are saved in the encrypted catalog. It holds
+        account and vault identifiers, never passwords or tokens. An existing <code>secrets.json</code> is
+        imported once and renamed to <code>secrets.json.imported</code>.
       </p>
 
       <h3>The vault browser</h3>

@@ -441,6 +441,33 @@ fn field_frame(frame: &mut Frame, area: Rect, label: &str, focused: bool) -> Rec
     inner
 }
 
+/// A labelled single-line field. When `masked`, bullets replace the text so a
+/// paste is visible without revealing it.
+pub fn masked_input(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    value: &TextField,
+    placeholder: &str,
+    masked: bool,
+    focused: bool,
+) {
+    let area = Rect {
+        height: area.height.min(4),
+        ..area
+    };
+    let inner = field_frame(frame, area, label, focused);
+    if masked && !value.is_empty() {
+        let (text, cursor) = value.masked_window(usize::from(inner.width));
+        frame.render_widget(Paragraph::new(text), inner);
+        if focused {
+            place_cursor(frame, inner, cursor, 0);
+        }
+    } else {
+        input_text(frame, inner, value, placeholder, focused);
+    }
+}
+
 /// A labelled single-line text field, four rows tall. The terminal cursor is
 /// placed at the insertion point while focused.
 pub fn input(

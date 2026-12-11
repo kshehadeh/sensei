@@ -1,15 +1,16 @@
-//! The vault connections this computer uses, saved in
-//! `~/.config/sensei/secrets.json`. It holds identifiers only; signing in is
-//! left to the provider's own tools. The format matches the `store` command
-//! line tool, whose configuration can be imported.
+//! The vault connections this computer uses. They live in the Sensei catalog
+//! as identifiers only; signing in is left to the provider's own tools.
+//!
+//! An existing `secrets.json` is imported the first time Sensei opens it, then
+//! renamed to `secrets.json.imported` and never read again. The `store` tool's
+//! own file is still read when the user asks to import it.
 
 use super::provider::Settings;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -79,12 +80,17 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
-/// `~/.config/sensei/secrets.json`, unless `SENSEI_SECRETS_CONFIG` is set.
-pub fn path() -> Result<PathBuf> {
-    match env_path("SENSEI_SECRETS_CONFIG") {
-        Some(path) => Ok(path),
-        None => Ok(crate::paths::sensei_dir()?.join("secrets.json")),
+/// `secrets.json` beside the catalog, or the file `SENSEI_SECRETS_CONFIG`
+/// named before connections moved into the catalog. Read once, on the first open.
+fn legacy_path() -> Result<PathBuf> {
+    if let Some(path) = env_path("SENSEI_SECRETS_CONFIG") {
+        return Ok(path);
     }
+    let catalog = crate::catalog::Catalog::default_path()?;
+    let directory = catalog
+        .parent()
+        .context("Sensei catalog path has no directory")?;
+    Ok(directory.join("secrets.json"))
 }
 
 /// Where the `store` command line tool keeps its configuration.
@@ -108,7 +114,92 @@ fn env_path(name: &str) -> Option<PathBuf> {
 }
 
 impl Config {
-    /// Read a configuration. A missing file is an empty configuration.
+    /// Read the saved connections, importing `secrets.json` the first time.
+    pub fn open() -> Result<Self> {
+        let mut catalog = crate::catalog::Catalog::open_default()?;
+        catalog.import_file_once("secrets", &legacy_path()?, parse_legacy)?;
+        Self::from_catalog(&catalog)
+    }
+
+    /// Write the connections and list preferences. The import marker stays set.
+    pub fn save(&self) -> Result<()> {
+        let mut catalog = crate::catalog::Catalog::open_default()?;
+        catalog.import_file_once("secrets", &legacy_path()?, parse_legacy)?;
+        catalog.write_settings("secrets", &self.stored(), &self.preference_map())
+    }
+
+    fn from_catalog(catalog: &crate::catalog::Catalog) -> Result<Self> {
+        let stored = catalog.read_connections("secrets")?;
+        let preferences = catalog.preferences("secrets")?;
+        let mut config = Self {
+            version: VERSION,
+            default: stored.default_id,
+            connections: stored
+                .connections
+                .into_iter()
+                .map(|(id, connection)| {
+                    (
+                        id,
+                        Connection {
+                            provider: connection.provider,
+                            settings: connection.settings,
+                        },
+                    )
+                })
+                .collect(),
+            ..Self::default()
+        };
+        if let Some(guidance) = preferences.get("rename_guidance") {
+            config.rename_guidance = guidance.clone();
+        }
+        config.tui_view = TuiView {
+            grouping: preferences.get("grouping").cloned().unwrap_or_default(),
+            sort_by: preferences.get("sort_by").cloned().unwrap_or_default(),
+            descending: preferences
+                .get("descending")
+                .is_some_and(|value| value == "true"),
+        };
+        Ok(config)
+    }
+
+    fn stored(&self) -> crate::catalog::StoredConnections {
+        crate::catalog::StoredConnections {
+            default_id: self.default.clone(),
+            connections: self
+                .connections
+                .iter()
+                .map(|(id, connection)| {
+                    (
+                        id.clone(),
+                        crate::catalog::StoredConnection {
+                            provider: connection.provider.clone(),
+                            settings: connection.settings.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn preference_map(&self) -> BTreeMap<String, String> {
+        let mut preferences = BTreeMap::new();
+        if !self.rename_guidance.is_empty() {
+            preferences.insert("rename_guidance".into(), self.rename_guidance.clone());
+        }
+        if !self.tui_view.grouping.is_empty() {
+            preferences.insert("grouping".into(), self.tui_view.grouping.clone());
+        }
+        if !self.tui_view.sort_by.is_empty() {
+            preferences.insert("sort_by".into(), self.tui_view.sort_by.clone());
+        }
+        if self.tui_view.descending {
+            preferences.insert("descending".into(), "true".into());
+        }
+        preferences
+    }
+
+    /// Read a JSON configuration. A missing file is an empty configuration.
+    /// Used for the `store` tool's file and for the one-time secrets import.
     pub fn load(path: &Path) -> Result<Self> {
         let data = match fs::read(path) {
             Ok(data) => data,
@@ -117,39 +208,7 @@ impl Config {
                 return Err(error).with_context(|| format!("Cannot read {}", path.display()));
             }
         };
-        let mut config: Self = serde_json::from_slice(&data)
-            .with_context(|| format!("Cannot parse {}", path.display()))?;
-        ensure!(
-            config.version <= VERSION,
-            "{} was written by a newer version",
-            path.display()
-        );
-        if config.connections.is_empty() {
-            // The original `store` format held a single unnamed connection.
-            let single = serde_json::from_slice::<Connection>(&data);
-            if let Some(connection) = single.ok().filter(|single| !single.provider.is_empty()) {
-                config.default = "default".into();
-                config.connections.insert("default".into(), connection);
-            }
-        }
-        Ok(config)
-    }
-
-    /// Replace the file in one step, readable only by the user.
-    pub fn save(&mut self, path: &Path) -> Result<()> {
-        self.version = VERSION;
-        let directory = path.parent().context("Invalid configuration path")?;
-        let write = || -> Result<()> {
-            fs::create_dir_all(directory)?;
-            let mut file = tempfile::Builder::new()
-                .prefix(".secrets-")
-                .tempfile_in(directory)?;
-            serde_json::to_writer_pretty(&mut file, self)?;
-            file.write_all(b"\n")?;
-            file.persist(path)?;
-            Ok(())
-        };
-        write().with_context(|| format!("Cannot save {}", path.display()))
+        parse_bytes(&data, &path.display().to_string())
     }
 
     fn ids(&self) -> String {
@@ -268,6 +327,31 @@ impl Config {
     }
 }
 
+fn parse_legacy(
+    bytes: &[u8],
+) -> Result<(crate::catalog::StoredConnections, BTreeMap<String, String>)> {
+    let config = parse_bytes(bytes, "secrets.json")?;
+    Ok((config.stored(), config.preference_map()))
+}
+
+fn parse_bytes(data: &[u8], label: &str) -> Result<Config> {
+    let mut config: Config =
+        serde_json::from_slice(data).with_context(|| format!("Cannot parse {label}"))?;
+    ensure!(
+        config.version <= VERSION,
+        "{label} was written by a newer version"
+    );
+    if config.connections.is_empty() {
+        // The original `store` format held a single unnamed connection.
+        let single = serde_json::from_slice::<Connection>(data);
+        if let Some(connection) = single.ok().filter(|single| !single.provider.is_empty()) {
+            config.default = "default".into();
+            config.connections.insert("default".into(), connection);
+        }
+    }
+    Ok(config)
+}
+
 pub const NOT_CONFIGURED: &str =
     "Secrets are not set up on this computer; run `sensei secrets setup`";
 
@@ -343,7 +427,7 @@ mod tests {
     #[test]
     fn round_trips_every_setting_from_store() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("new/secrets.json");
+        let path = dir.path().join("sensei.db");
         let mut store = load(
             r#"{"version":2,"default":"work",
                 "connections":{"work":{"provider":"1password","settings":{"vault_id":"v1"}}},
@@ -355,18 +439,41 @@ mod tests {
         assert_eq!(store.tui_view.sort_by, "updated");
         let mut config = Config::default();
         config.import(store.clone()).unwrap();
-        config.save(&path).unwrap();
+        let mut catalog = crate::catalog::Catalog::open_with_test_key(&path).unwrap();
+        catalog
+            .write_settings("secrets", &config.stored(), &config.preference_map())
+            .unwrap();
         let agent = store.agent.take().unwrap().general().unwrap();
         assert_eq!(agent.name(), "gemini --acp");
-        assert_eq!(Config::load(&path).unwrap(), store);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
+        assert_eq!(Config::from_catalog(&catalog).unwrap(), store);
         // Importing never replaces connections that are already in use.
         assert!(config.import(store).is_err());
         assert!(Config::default().import(Config::default()).is_err());
+    }
+
+    #[test]
+    fn going_back_to_default_preferences_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog =
+            crate::catalog::Catalog::open_with_test_key(&dir.path().join("sensei.db")).unwrap();
+        let mut config = Config::default();
+        config.add("work", connection()).unwrap();
+        config.rename_guidance = "kebab-case".into();
+        config.tui_view = TuiView {
+            grouping: "tag".into(),
+            sort_by: "updated".into(),
+            descending: true,
+        };
+        catalog
+            .write_settings("secrets", &config.stored(), &config.preference_map())
+            .unwrap();
+        config.rename_guidance.clear();
+        config.tui_view = TuiView::default();
+        catalog
+            .write_settings("secrets", &config.stored(), &config.preference_map())
+            .unwrap();
+        let saved = Config::from_catalog(&catalog).unwrap();
+        assert!(saved.rename_guidance.is_empty());
+        assert_eq!(saved.tui_view, TuiView::default());
     }
 }

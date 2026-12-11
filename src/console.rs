@@ -64,6 +64,14 @@ impl Console {
         })
     }
 
+    /// Read a single token. A terminal asks inline. A pipe supplies the text.
+    pub fn read_token(&mut self, question: &str) -> Result<Zeroizing<String>> {
+        if self.terminal {
+            return prompt::token(question);
+        }
+        self.read_text(question)
+    }
+
     /// Read text to store: from a hidden prompt, or everything piped in.
     pub fn read_text(&mut self, question: &str) -> Result<Zeroizing<String>> {
         if self.terminal {
@@ -203,5 +211,7 @@ mod tests {
         assert!(console("y\n", false).ask("To", "./x").is_err());
         let text = console("a\r\nb\n\n", false).read_text("?").unwrap();
         assert_eq!(*text, "a\r\nb\n\n");
+        let token = console("secret-token\n", false).read_token("?").unwrap();
+        assert_eq!(*token, "secret-token\n");
     }
 }

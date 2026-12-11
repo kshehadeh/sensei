@@ -215,6 +215,21 @@ impl TextField {
         (shown, cursor)
     }
 
+    /// Bullets in place of the text, scrolled like [`Self::window`]. The length
+    /// shows that a paste arrived. The text does not.
+    pub fn masked_window(&self, columns: usize) -> (String, usize) {
+        if columns == 0 {
+            return (String::new(), 0);
+        }
+        let before = self.before().graphemes(true).count();
+        let after = self.after().graphemes(true).count();
+        let room = columns.saturating_sub(1);
+        let reserved = after.min(columns / 3);
+        let shown_before = before.min(room.saturating_sub(reserved));
+        let shown_after = after.min(room.saturating_sub(shown_before));
+        ("•".repeat(shown_before + shown_after), shown_before)
+    }
+
     /// The text as rows of at most `columns` cells, and the cursor's row and
     /// cell.
     pub fn rows(&self, columns: usize) -> (Vec<String>, (usize, usize)) {
@@ -345,6 +360,12 @@ mod tests {
         press(&mut field, &[(KeyCode::Home, NONE)]);
         assert_eq!(field.window(6), ("012345".into(), 0));
         assert_eq!(TextField::from("项目").window(4), ("目".into(), 2));
+        let mut secret = TextField::from("0123456789");
+        assert_eq!(secret.masked_window(6), ("•••••".into(), 5));
+        press(&mut secret, &[(KeyCode::Left, NONE); 4]);
+        assert_eq!(secret.masked_window(6), ("•••••".into(), 3));
+        assert!(!secret.masked_window(20).0.contains('0'));
+        assert_eq!(secret.masked_window(0), (String::new(), 0));
         for columns in 0..3 {
             assert!(width(&field.window(columns).0) <= columns);
         }

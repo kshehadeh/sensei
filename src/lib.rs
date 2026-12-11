@@ -4,6 +4,7 @@ pub mod backend;
 pub mod catalog;
 pub mod cli;
 mod console;
+pub mod notes;
 pub mod output;
 pub mod paths;
 pub mod process;
