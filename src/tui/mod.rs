@@ -1,6 +1,7 @@
 mod capture;
 mod editor;
 mod feature;
+mod notes;
 pub(crate) mod prompt;
 mod recording;
 mod secrets;
@@ -19,6 +20,7 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use feature::{Feature, QuitState};
+use notes::NotesTab;
 use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Padding, Paragraph, Wrap},
@@ -153,15 +155,24 @@ pub fn render_help_screenshots(dir: &std::path::Path) -> Result<()> {
 
 /// Open the workspace on the Recording tab.
 pub fn run() -> Result<()> {
-    run_on(0, None)
+    run_on(0, None, None)
 }
 
 /// Open the workspace on the Secrets tab, with the given or default connection.
 pub fn run_secrets(connection: Option<String>) -> Result<()> {
-    run_on(1, connection)
+    run_on(1, connection, None)
 }
 
-fn run_on(selected: usize, connection: Option<String>) -> Result<()> {
+/// Open the workspace on the Notes tab, with the given or default connection.
+pub fn run_notes(connection: Option<String>) -> Result<()> {
+    run_on(2, None, connection)
+}
+
+fn run_on(
+    selected: usize,
+    secrets: Option<String>,
+    notes_connection: Option<String>,
+) -> Result<()> {
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "The workspace requires an interactive terminal. Use `sensei --help` for CLI commands"
@@ -174,7 +185,8 @@ fn run_on(selected: usize, connection: Option<String>) -> Result<()> {
     // features wait for their workers.
     let mut workspace = Workspace::new(vec![
         feature::deferred("Recording", || Ok(Box::new(RecordingTab::new()?))),
-        Box::new(SecretsTab::new(connection)),
+        Box::new(SecretsTab::new(secrets)),
+        Box::new(NotesTab::new(notes_connection)),
     ]);
     workspace.select(selected);
     let previous_hook = std::panic::take_hook();
@@ -183,7 +195,7 @@ fn run_on(selected: usize, connection: Option<String>) -> Result<()> {
         // the terminal here would break its still-running event loop.
         if matches!(
             std::thread::current().name(),
-            Some(capture::WORKER_NAME | secrets::WORKER_NAME)
+            Some(capture::WORKER_NAME | secrets::WORKER_NAME | notes::WORKER_NAME)
         ) {
             return;
         }

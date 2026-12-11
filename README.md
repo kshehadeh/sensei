@@ -2,16 +2,18 @@
 
 Help and screenshots: [sensei.iwonderdesigns.com](https://sensei.iwonderdesigns.com).
 
-A Rust CLI and full-screen terminal workspace with two features:
+A Rust CLI and full-screen terminal workspace with three features:
 
 - **[Recording](#recording)** captures macOS system playback, microphone input, or
   both into one WAV file, and transcribes it on your Mac. No account, cloud
   service, or virtual audio driver is required.
 - **[Secrets](#secrets)** keeps files, folders, and text in 1Password, so your other
   computers can use them.
+- **[Notes](#notes)** keeps markdown notes in the Notes app. Sensei does not
+  store the text, and it only shows notes in the folder it manages.
 
 Recording works on macOS only. Secrets works on macOS and Linux, and is built but
-less tested on Windows.
+less tested on Windows. Notes talks to the Notes app, so it works on macOS only.
 
 ## Requirements
 
@@ -24,6 +26,11 @@ To use secrets:
 
 - The [1Password CLI](https://developer.1password.com/docs/cli/get-started/) and an
   account it can sign in to.
+
+To use notes:
+
+- macOS, with the Notes app. The first time, allow your terminal to control
+  Notes under System Settings > Privacy & Security > Automation.
 
 To build:
 
@@ -79,8 +86,8 @@ release without replacing the local build.
 ### Terminal workspace
 
 Run `sensei` (or `sensei tui`) in an interactive terminal to open the Ratatui
-workspace. The header shows the **Recording** and [**Secrets**](#secrets-tab)
-tabs and a live status: the library size, or a red `● REC` clock while capturing,
+workspace. The header shows the **Recording**, [**Secrets**](#secrets-tab), and
+[**Notes**](#notes-tab) tabs and a live status: the library size, or a red `● REC` clock while capturing,
 which stays visible on either tab.
 Recordings are listed on the left with their length and date; the selected
 recording's details and metadata are on the right. Below 84 columns the panes
@@ -430,6 +437,68 @@ copies `store`'s settings once, including its coding agent if you have not chose
 Set `SENSEI_SECRETS_OP_BIN` if `op` is not on your PATH, and
 `SENSEI_SECRETS_CONFIG` to keep the settings in a different file.
 
+## Notes
+
+`sensei notes` keeps markdown notes in the Notes app on this Mac. Sensei does
+not store the text. It lists only the notes in a folder named `Sensei`, which
+it creates in the account you choose. Notes you keep anywhere else stay hidden.
+The Notes scripting interface has no separate tag field, and a markdown heading
+would become a tag, so the folder is the marker.
+
+```sh
+sensei notes setup
+sensei notes status
+pbpaste | sensei notes create --name "Week review"
+sensei notes show "Week review"
+sensei notes list
+```
+
+### Notes tab
+
+Run `sensei notes` (or press Tab in the workspace) to browse the folder. Notes
+are loaded when you first open the tab. The list shows titles only. The
+markdown is read when you open a note and forgotten when you close it.
+
+| Key | Action |
+| --- | --- |
+| Enter | Read the selected note |
+| c | Copy the markdown while reading it |
+| n | Create a note |
+| e | Edit the selected note |
+| Ctrl+S | Save the note you are editing. Enter adds a line |
+| o | Open the note in Notes |
+| d / Delete | Delete, after confirming with `y`. Notes keeps it in Recently Deleted for 30 days |
+| / | Filter by words in the title |
+| r | Refresh |
+| Esc | Cancel what is running, clear the filter, or quit |
+
+Leaving while a note is being saved asks first, because stopping may or may not
+undo it. If a save fails, the editor comes back with what you entered. A note
+that changed in Notes since you opened it is not overwritten.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `setup [--account A] [--as ID]` | Choose a Notes account and use its `Sensei` folder. |
+| `status` | Check settings and access. Its nonzero if something is wrong. |
+| `list [--json]` | List managed notes. Never reads their text. |
+| `show NAME`, `show --id ID` | Print a note's markdown. |
+| `create --name N` | Create a note from markdown on standard input. |
+| `edit NAME [--title T]`, `edit --id ID` | Replace a note's markdown from standard input. |
+| `delete NAME`, `delete --id ID` | Delete a note after you type `yes`. |
+| `open NAME` | Open a note in the Notes app. |
+| `connection add`, `list`, `default ID`, `remove ID` | Manage several accounts. |
+
+Add `-c ID` to any command to use a connection other than the default. Two
+notes with the same title need `--id`. A locked note is listed, and its text
+stays in Notes until you unlock it there.
+
+Connections are saved in `~/.config/sensei/notes.json`, readable only by you.
+It holds the account and folder names, never the notes.
+
+Set `SENSEI_NOTES_CONFIG` to keep the settings in a different file.
+
 ## Coding agent
 
 Sensei can ask a coding agent you already use for suggestions. For now, the
@@ -478,9 +547,10 @@ They also cover catalog persistence and v1 migration, discovery/import, metadata
 display names, delete confirmation, Trash failures and active-file protection,
 capture cancellation and failure handling with controlled capture fixtures,
 quit/save races, and TUI layouts at multiple sizes. `tests/secrets.rs` runs the
-secrets commands against `examples/fakeop.rs`, a simulated 1Password CLI, and
-`tests/agent.rs` uses `examples/fakeagent.rs`, so no test touches a real vault or
-asks a real agent. Live terminal checks can use
+secrets commands against `examples/fakeop.rs`, a simulated 1Password CLI,
+`tests/notes.rs` runs the notes commands against `examples/fakenotes.rs`, a
+simulated Notes app, and `tests/agent.rs` uses `examples/fakeagent.rs`, so no
+test touches a real vault, the Notes app, or asks a real agent. Live terminal checks can use
 a temporary `HOME` to avoid modifying the real catalog or scanning personal
 recordings.
 Live capture also needs manual permission and hardware checks:
@@ -513,7 +583,7 @@ Release tags (`vMAJOR.MINOR.PATCH`, on commits reachable from `main`) publish:
 | Linux | x86-64, ARM64 | `.tar.gz` |
 | Windows | x86-64 | `.zip` |
 
-Linux and Windows binaries support secrets and the recording library but **cannot record audio yet**.
+Linux and Windows binaries support secrets and the recording library but **cannot record audio or use Notes yet**.
 macOS binaries are Developer ID signed and notarized using the same
 GoReleaser/Quill approach as store, with a microphone entitlement. Releases
 include `checksums.txt` and update the `sensei` cask in `kshehadeh/homebrew-tap`.

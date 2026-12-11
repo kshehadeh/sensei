@@ -1,0 +1,376 @@
+//! The `sensei notes` commands.
+
+use super::{
+    config::{self, Config, Connection},
+    definition, describe, open,
+    provider::{self, Check, Note, PROVIDERS, Preset, Provider, Summary},
+    sort,
+};
+use crate::{
+    cli::{
+        Reported,
+        notes::{ConnectArgs, ConnectionCommand, NotesArgs, NotesCommand},
+    },
+    console::{Console, print, print_table},
+    process::Control,
+    tui::widgets::printable,
+};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
+use clap::CommandFactory;
+use serde::Serialize;
+use std::{
+    io::{self, IsTerminal, Read},
+    sync::Once,
+};
+
+pub fn run(args: NotesArgs) -> Result<()> {
+    let Some(command) = args.command else {
+        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            return crate::tui::run_notes(args.connection);
+        }
+        let mut cli = crate::cli::Cli::command();
+        cli.build();
+        let notes = cli
+            .find_subcommand_mut("notes")
+            .context("Cannot find the notes commands")?;
+        return Ok(notes.print_help()?);
+    };
+    let connection = args.connection.as_deref();
+    match command {
+        NotesCommand::Setup { connect } => setup(connect),
+        NotesCommand::Status => status(connection),
+        NotesCommand::List { json } => list(connection, json),
+        NotesCommand::Show { name, id } => show(connection, name.as_deref(), id.as_deref()),
+        NotesCommand::Create { name } => create(connection, &name),
+        NotesCommand::Edit { name, id, title } => {
+            edit(connection, name.as_deref(), id.as_deref(), title.as_deref())
+        }
+        NotesCommand::Delete { name, id } => delete(connection, name.as_deref(), id),
+        NotesCommand::Open { name, id } => open_note(connection, name.as_deref(), id.as_deref()),
+        NotesCommand::Connection { command } => match command {
+            ConnectionCommand::Add(args) => add_connection(&mut Console::new(), args),
+            ConnectionCommand::List => list_connections(),
+            ConnectionCommand::Default { id } => {
+                update_config(|config| config.set_default(&id))?;
+                println!("Default connection is now {id:?}.");
+                Ok(())
+            }
+            ConnectionCommand::Remove { id } => remove_connection(&id),
+        },
+    }
+}
+
+/// Explain a wait, which is usually an Automation prompt that may have opened
+/// behind other windows.
+fn patient(provider: &'static str) -> Control {
+    let told = Once::new();
+    Control::on_slow(move || {
+        told.call_once(|| {
+            eprintln!(
+                "Waiting for {provider}. If it is asking for permission, its window may be behind others. Press Ctrl+C to cancel."
+            );
+        });
+    })
+}
+
+struct Session {
+    notes: Box<dyn Provider>,
+    location: String,
+    deletion: &'static str,
+}
+
+impl Session {
+    fn open(id: Option<&str>) -> Result<Self> {
+        let config = Config::load(&config::path()?)?;
+        let (id, connection) = config.select(id)?;
+        let mut location = describe(connection);
+        if config.connections.len() > 1 {
+            location = format!("{id}: {location}");
+        }
+        let definition = definition(connection)?;
+        let control = patient(definition.display_name);
+        Ok(Self {
+            notes: open(connection, control)?,
+            location: printable(&location),
+            deletion: definition.deletion,
+        })
+    }
+}
+
+fn update_config(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<Config> {
+    let path = config::path()?;
+    let mut config = Config::load(&path)?;
+    change(&mut config)?;
+    config.save(&path)?;
+    Ok(config)
+}
+
+fn setup(args: ConnectArgs) -> Result<()> {
+    add_connection(&mut Console::new(), args)
+}
+
+fn add_connection(console: &mut Console, args: ConnectArgs) -> Result<()> {
+    let definition = match &args.provider {
+        Some(name) => provider::lookup(name).with_context(|| {
+            format!(
+                "Unknown provider {name:?}; available: {}",
+                provider::names()
+            )
+        })?,
+        None if PROVIDERS.len() == 1 => &PROVIDERS[0],
+        None => {
+            let names: Vec<String> = PROVIDERS
+                .iter()
+                .map(|definition| definition.display_name.into())
+                .collect();
+            &PROVIDERS[console.choose("Select a note taker", &names)?]
+        }
+    };
+    let preset = Preset {
+        account: args.account,
+    };
+    let connection = Connection {
+        provider: definition.name.into(),
+        settings: (definition.setup)(console, &preset, patient(definition.display_name))?,
+    };
+    let location = describe(&connection);
+    let mut id = String::new();
+    let config = update_config(|config| {
+        let account = connection.settings.get("account");
+        id = args
+            .id
+            .clone()
+            .unwrap_or_else(|| config.suggest_id(account.map_or("", String::as_str)));
+        config.add(&id, connection)
+    })?;
+    println!("Saved connection {id:?} for {}.", printable(&location));
+    if config.default != id {
+        println!(
+            "The default connection is {:?}; change it with `sensei notes connection default {id}`.",
+            config.default
+        );
+    }
+    println!("Run `sensei notes status` to check access.");
+    Ok(())
+}
+
+fn list_connections() -> Result<()> {
+    let config = Config::load(&config::path()?)?;
+    ensure!(
+        !config.connections.is_empty(),
+        "Notes are not set up. Run `sensei notes setup`"
+    );
+    let mut rows = vec![
+        vec!["", "ID", "WHERE"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    ];
+    for (id, connection) in &config.connections {
+        rows.push(vec![
+            if id == &config.default { "*" } else { "" }.into(),
+            id.clone(),
+            describe(connection),
+        ]);
+    }
+    print_table(&rows)
+}
+
+fn remove_connection(id: &str) -> Result<()> {
+    update_config(|config| config.remove(id))?;
+    println!("Forgot connection {id:?}. The notes were not changed.");
+    Ok(())
+}
+
+fn status(connection: Option<&str>) -> Result<()> {
+    let mut ready = true;
+    let opened = Session::open(connection);
+    let session = match opened {
+        Ok(session) => session,
+        Err(error) => {
+            println!("FAIL Configuration: {}", printable(&format!("{error:#}")));
+            println!("\nNotes are not ready.");
+            return Err(Reported.into());
+        }
+    };
+    println!("ok   Configuration: {}", printable(&session.location));
+    session.notes.status(&mut |check| {
+        ready &= check.ok;
+        print_check(&check);
+    });
+    if ready {
+        println!("\nNotes are ready.");
+        Ok(())
+    } else {
+        println!("\nNotes are not ready.");
+        Err(Reported.into())
+    }
+}
+
+fn print_check(check: &Check) {
+    let mark = if check.ok { "ok  " } else { "FAIL" };
+    println!("{mark} {}: {}", check.name, printable(&check.detail));
+    if let Some(fix) = &check.fix {
+        println!("     Fix: {fix}");
+    }
+}
+
+fn notes(session: &Session) -> Result<Vec<Summary>> {
+    let mut notes = session.notes.list()?;
+    sort(&mut notes);
+    Ok(notes)
+}
+
+fn find(notes: &[Summary], name: Option<&str>, id: Option<&str>) -> Result<Summary> {
+    if let Some(id) = id {
+        return notes
+            .iter()
+            .find(|note| note.id == id)
+            .cloned()
+            .with_context(|| format!("No managed note has ID {id:?}"));
+    }
+    let name = name.context("Name a note, or pass --id")?;
+    let matches: Vec<&Summary> = notes.iter().filter(|note| note.title == name).collect();
+    match matches.as_slice() {
+        [] => bail!("No managed note is named {name:?}"),
+        [note] => Ok((*note).clone()),
+        _ => bail!("More than one note is named {name:?}; pass --id"),
+    }
+}
+
+fn list(connection: Option<&str>, json: bool) -> Result<()> {
+    let session = Session::open(connection)?;
+    let notes = notes(&session)?;
+    if json {
+        let entries: Vec<_> = notes.iter().map(entry).collect();
+        return print((serde_json::to_string_pretty(&entries)? + "\n").as_bytes());
+    }
+    if notes.is_empty() {
+        eprintln!("No notes in {}.", session.location);
+        return Ok(());
+    }
+    let mut rows = vec![["TITLE", "UPDATED", "ID"].map(String::from).to_vec()];
+    rows.extend(notes.iter().map(|note| {
+        let mut title = note.title.clone();
+        if note.locked {
+            title.push_str(" (locked)");
+        }
+        vec![title, when(note.updated), note.id.clone()]
+    }));
+    print_table(&rows)
+}
+
+#[derive(Serialize)]
+struct Entry<'a> {
+    id: &'a str,
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated: Option<String>,
+    locked: bool,
+}
+
+fn entry(note: &Summary) -> Entry<'_> {
+    let stamp = |date: Option<DateTime<Utc>>| {
+        date.map(|date| date.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+    };
+    Entry {
+        id: &note.id,
+        title: &note.title,
+        created: stamp(note.created),
+        updated: stamp(note.updated),
+        locked: note.locked,
+    }
+}
+
+fn when(date: Option<DateTime<Utc>>) -> String {
+    date.map(|date| {
+        date.with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    })
+    .unwrap_or_else(|| "-".into())
+}
+
+fn show(connection: Option<&str>, name: Option<&str>, id: Option<&str>) -> Result<()> {
+    let session = Session::open(connection)?;
+    let note = find(&notes(&session)?, name, id)?;
+    let note = read(&session, &note)?;
+    print(note.markdown.as_bytes())
+}
+
+fn open_note(connection: Option<&str>, name: Option<&str>, id: Option<&str>) -> Result<()> {
+    let session = Session::open(connection)?;
+    let note = find(&notes(&session)?, name, id)?;
+    session.notes.show(&note.id)?;
+    println!("Opened {:?} in Notes.", note.title);
+    Ok(())
+}
+
+fn create(connection: Option<&str>, name: &str) -> Result<()> {
+    let markdown = read_markdown()?;
+    let session = Session::open(connection)?;
+    let note = session.notes.create(name, &markdown)?;
+    println!("Created {:?} ({}).", note.title, note.id);
+    Ok(())
+}
+
+fn edit(
+    connection: Option<&str>,
+    name: Option<&str>,
+    id: Option<&str>,
+    title: Option<&str>,
+) -> Result<()> {
+    let markdown = read_markdown()?;
+    let session = Session::open(connection)?;
+    let note = find(&notes(&session)?, name, id)?;
+    ensure!(!note.locked, "This note is locked in Notes");
+    let title = title.unwrap_or(&note.title);
+    session
+        .notes
+        .update(&note.id, note.updated, title, &markdown)?;
+    println!("Updated {title:?}.");
+    Ok(())
+}
+
+fn delete(connection: Option<&str>, name: Option<&str>, id: Option<String>) -> Result<()> {
+    let mut console = Console::new();
+    ensure!(
+        console.is_interactive(),
+        "Deleting needs confirmation in a terminal"
+    );
+    let session = Session::open(connection)?;
+    let note = find(&notes(&session)?, name, id.as_deref())?;
+    let question = format!(
+        "Delete {:?} ({}) from {}? {} Type yes to confirm",
+        note.title, note.id, session.location, session.deletion
+    );
+    if !console.ask(&question, "no")?.eq_ignore_ascii_case("yes") {
+        eprintln!("Nothing was deleted.");
+        return Ok(());
+    }
+    session.notes.delete(&note.id)?;
+    println!("Deleted {:?}.", note.title);
+    Ok(())
+}
+
+fn read(session: &Session, note: &Summary) -> Result<Note> {
+    ensure!(!note.locked, "This note is locked in Notes");
+    session.notes.read(&note.id)
+}
+
+/// Markdown from a pipe. A terminal is sent to the workspace instead, because
+/// a line prompt cannot edit a note.
+fn read_markdown() -> Result<String> {
+    ensure!(
+        !io::stdin().is_terminal(),
+        "Pipe the markdown on standard input, or create the note in the workspace with `sensei notes`"
+    );
+    let mut markdown = String::new();
+    io::stdin()
+        .read_to_string(&mut markdown)
+        .context("Cannot read the note")?;
+    Ok(markdown)
+}

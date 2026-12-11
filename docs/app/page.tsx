@@ -15,20 +15,22 @@ export default function Home() {
         {BANNER}
       </pre>
       <p className="tagline">
-        Record what you hear on your Mac, and keep files, folders, and text in a vault your other computers
-        can pull from.
+        Record what you hear on your Mac, keep files and text in a vault your other computers can pull
+        from, and keep markdown notes in Notes.
       </p>
 
       <section id="what">
         <h2>what is this</h2>
         <p>
-          <code>sensei</code> is a terminal workspace with two capabilities.{" "}
+          <code>sensei</code> is a terminal workspace with three capabilities.{" "}
           <a href="/recording">Recording</a> captures macOS system playback, the microphone, or both into one
           WAV, and can transcribe it on your Mac. <a href="/secrets">Secrets</a> keeps files, folders, and
           text in 1Password so another computer with the same vault can use them. It is a port of{" "}
-          <a href="https://github.com/kshehadeh/store">store</a>, and the two tools share items.
+          <a href="https://github.com/kshehadeh/store">store</a>, and the two tools share items.{" "}
+          <a href="/notes">Notes</a> keeps markdown notes in the Notes app and shows only the ones in its
+          Sensei folder.
         </p>
-        <p>Run <code>sensei</code> with no arguments to open the workspace. Tab moves between the two.</p>
+        <p>Run <code>sensei</code> with no arguments to open the workspace. Tab moves between the three.</p>
       </section>
 
       <section id="capabilities">
@@ -57,6 +59,13 @@ export default function Home() {
           alt="The Secrets tab listing five vault items, with details for api-env"
           caption="Items tagged under store/. Contents stay in the vault until you pull."
         />
+        <h3>
+          <a href="/notes">notes</a>
+        </h3>
+        <p>
+          Read and write markdown notes that stay in the Notes app. Sensei lists only the notes in the
+          folder it manages. macOS.
+        </p>
       </section>
 
       <section id="install">
@@ -64,8 +73,8 @@ export default function Home() {
         <p>
           Recording needs macOS 15 or newer. Secrets needs the{" "}
           <a href="https://developer.1password.com/docs/cli/get-started/">1Password CLI</a> (<code>op</code>)
-          and works on macOS and Linux. Windows builds include secrets and the recording library, and cannot
-          capture audio yet.
+          and works on macOS and Linux. Notes needs the Notes app on macOS. Windows builds include secrets
+          and the recording library, and cannot capture audio or use Notes yet.
         </p>
 
         <h3>Homebrew (recommended)</h3>
