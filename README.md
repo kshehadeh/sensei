@@ -2,7 +2,8 @@
 
 A Rust CLI and full-screen terminal workspace for local media work. Sensei records macOS system playback,
 microphone input, or both into one WAV file. No account, cloud service, or virtual
-audio driver is required.
+audio driver is required for recording. It can also use items stored in
+[1Password](#secrets).
 
 ## Requirements
 
@@ -294,6 +295,48 @@ applications, not from a selectable output device. `devices` lists microphone
 inputs only. Use headphones with `both` to avoid the microphone also picking up
 speaker playback; this version does not perform echo cancellation.
 
+## Secrets
+
+`sensei secrets` works with files, folders, and text kept in a password manager,
+so other computers with access to the same vault can use them. 1Password is
+supported through its own command line tool, which handles signing in:
+
+```sh
+brew install --cask 1password-cli
+# Then turn on Settings > Developer > Integrate with 1Password CLI in the app.
+sensei secrets setup
+sensei secrets status
+```
+
+This is being ported from [store](https://github.com/kshehadeh/store) in stages.
+So far Sensei can connect to a vault and list its items; use `store` to add and
+retrieve them. Both tools use the same items, so they can be used side by side.
+
+| Command | What it does |
+| --- | --- |
+| `setup [--vault V] [--account A] [--as ID]` | Choose a vault. Offers to import existing `store` settings. |
+| `setup --from-store` | Import connections and preferences from `store` without asking. |
+| `status` | Check settings, sign-in, and vault access. Exits nonzero if something is wrong. |
+| `list [--tag T]... [--json]` | List stored items. Never reads their contents. |
+| `connection add`, `list`, `default ID`, `remove ID` | Manage several vaults. |
+
+1Password may ask you to approve access the first time, in a window that can open
+behind others. Sensei waits for your answer and says so after a moment.
+
+Add `-c ID` to `status` or `list` to use a connection other than the default.
+
+Any item in the vault with a tag under `store/` is listed, whoever created it.
+`--tag project/api` means `store/project/api` and matches whole segments, so
+`project` matches `project/api` but not `projectile`. Repeated tags must all
+match. Automatic tags can be used too, such as `--tag meta/type/folder`.
+
+Connections are saved in `~/.config/sensei/secrets.json`, readable only by you.
+It holds account and vault identifiers, never passwords or tokens. An import
+copies `store`'s settings once; later changes in either tool are not shared.
+
+Set `SENSEI_SECRETS_OP_BIN` if `op` is not on your PATH, and
+`SENSEI_SECRETS_CONFIG` to keep the settings in a different file.
+
 ## Development
 
 ```sh
@@ -307,7 +350,9 @@ PCM layouts, timestamp mixing, and resampling against an analytic waveform.
 They also cover catalog persistence and v1 migration, discovery/import, metadata isolation,
 display names, delete confirmation, Trash failures and active-file protection,
 capture cancellation and failure handling with controlled capture fixtures,
-quit/save races, and TUI layouts at multiple sizes. Live terminal checks can use
+quit/save races, and TUI layouts at multiple sizes. `tests/secrets.rs` runs the
+secrets commands against `examples/fakeop.rs`, a simulated 1Password CLI, so no
+test touches a real vault. Live terminal checks can use
 a temporary `HOME` to avoid modifying the real catalog or scanning personal
 recordings.
 Live capture also needs manual permission and hardware checks:

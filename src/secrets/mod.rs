@@ -1,0 +1,128 @@
+//! Keeps files, folders, and text in a third-party vault. Compatible with
+//! items created by the `store` command line tool.
+
+mod commands;
+pub mod config;
+mod console;
+mod onepassword;
+mod process;
+pub mod provider;
+pub mod tags;
+
+pub use commands::run;
+pub use process::{Cancelled, Control};
+
+use anyhow::{Context, Result};
+use provider::{Item, Kind, Provider};
+
+/// Items with a `store/` tag that match every filter, sorted by title.
+pub fn discover(provider: &dyn Provider, filters: &[String]) -> Result<Vec<Item>> {
+    let mut items = provider.list_items()?;
+    items.retain(|item| tags::discoverable(&item.tags) && tags::matches_all(&item.tags, filters));
+    items.sort_by(|a, b| (&a.title, &a.id).cmp(&(&b.title, &b.id)));
+    Ok(items)
+}
+
+/// Open the vault a connection points at.
+pub fn open(connection: &config::Connection, control: Control) -> Result<Box<dyn Provider>> {
+    (definition(connection)?.open)(&connection.settings, control)
+}
+
+fn definition(connection: &config::Connection) -> Result<&'static provider::Definition> {
+    provider::lookup(&connection.provider).with_context(|| {
+        format!(
+            "Unknown provider {:?}; available: {}",
+            connection.provider,
+            provider::names()
+        )
+    })
+}
+
+/// Describe where a connection points, for messages.
+pub fn describe(connection: &config::Connection) -> String {
+    match definition(connection) {
+        Ok(definition) => (definition.describe)(&connection.settings),
+        Err(_) => connection.provider.clone(),
+    }
+}
+
+/// The content type shown to users.
+pub fn type_label(item: &Item) -> String {
+    let recorded = || tags::type_of(&item.tags).map(String::from);
+    match item.kind {
+        Kind::Document => recorded().unwrap_or_else(|| tags::TYPE_FILE.into()),
+        Kind::Note => recorded().unwrap_or_else(|| "note".into()),
+        Kind::Fields => item.category.to_lowercase(),
+    }
+}
+
+/// The user's own labels in short form, without automatic metadata.
+pub fn labels(item: &Item) -> Vec<&str> {
+    let mut labels: Vec<&str> = item
+        .tags
+        .iter()
+        .filter(|tag| tags::is_store(tag) && !tags::is_meta(tag))
+        .map(|tag| tags::short(tag))
+        .collect();
+    labels.sort_unstable();
+    labels
+}
+
+/// The computer that last stored the item.
+pub fn host(item: &Item) -> Option<&str> {
+    tags::meta_value(&item.tags, "host")
+}
+
+/// The folder the item came from. Tags drop a path's leading slash, so it is
+/// restored unless the path starts with a drive letter.
+pub fn source(item: &Item) -> Option<String> {
+    tags::meta_value(&item.tags, "source").map(|source| {
+        let first = source.split('/').next().unwrap_or(source);
+        if first.ends_with(':') {
+            source.into()
+        } else {
+            format!("/{source}")
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(kind: Kind, category: &str, tags: &[&str]) -> Item {
+        Item {
+            id: "1".into(),
+            title: "t".into(),
+            category: category.into(),
+            kind,
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            created: None,
+            updated: None,
+        }
+    }
+
+    #[test]
+    fn describes_items_from_their_tags() {
+        let folder = item(
+            Kind::Document,
+            "Document",
+            &[
+                "work",
+                "store/z",
+                "store/a/b",
+                "store/meta/type/folder",
+                "store/meta/source/Users/me",
+            ],
+        );
+        assert_eq!(type_label(&folder), "folder");
+        assert_eq!(labels(&folder), ["a/b", "z"]);
+        assert_eq!(source(&folder).as_deref(), Some("/Users/me"));
+        assert_eq!(host(&folder), None);
+        assert_eq!(type_label(&item(Kind::Document, "Document", &[])), "file");
+        assert_eq!(type_label(&item(Kind::Note, "Secure Note", &[])), "note");
+        assert_eq!(type_label(&item(Kind::Fields, "Login", &[])), "login");
+        let windows = item(Kind::Document, "", &["store/meta/source/C:/Users"]);
+        assert_eq!(source(&windows).as_deref(), Some("C:/Users"));
+    }
+}

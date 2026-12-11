@@ -5,6 +5,7 @@ pub mod cli;
 pub mod output;
 pub mod paths;
 pub mod recorder;
+pub mod secrets;
 pub mod transcription;
 pub mod tui;
 pub mod update;

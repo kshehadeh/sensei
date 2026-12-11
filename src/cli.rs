@@ -1,3 +1,5 @@
+pub mod secrets;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{path::PathBuf, time::Duration};
 
@@ -25,6 +27,8 @@ pub enum Command {
     Record(RecordArgs),
     /// List available microphone IDs and the default input
     Devices,
+    /// Use files and text stored in a password manager such as 1Password
+    Secrets(secrets::SecretsArgs),
     /// Back up or restore the catalog encryption key
     Key {
         #[command(subcommand)]
@@ -105,6 +109,17 @@ pub struct RecordArgs {
     #[arg(long)]
     pub live_transcription: bool,
 }
+
+/// A failure the command has already explained, so only the exit code is left.
+#[derive(Debug)]
+pub struct Reported;
+
+impl std::fmt::Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The command failed")
+    }
+}
+impl std::error::Error for Reported {}
 
 pub fn parse_duration(value: &str) -> Result<Duration, String> {
     let invalid =
