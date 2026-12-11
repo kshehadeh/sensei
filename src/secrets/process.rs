@@ -123,6 +123,10 @@ pub fn run(
         }
         thread::sleep(POLL);
     };
+    // Ctrl+C reaches the command too, so it may fail before it is stopped here.
+    if control.is_cancelled() && !status.success() {
+        return Err(Cancelled.into());
+    }
     let join = |reader: thread::JoinHandle<io::Result<Zeroizing<Vec<u8>>>>| {
         reader
             .join()

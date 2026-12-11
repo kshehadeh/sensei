@@ -1,12 +1,16 @@
 //! Keeps files, folders, and text in a third-party vault. Compatible with
 //! items created by the `store` command line tool.
 
+mod archive;
 mod commands;
 pub mod config;
 mod console;
+pub mod keep;
 mod onepassword;
 mod process;
 pub mod provider;
+pub mod pull;
+mod restore;
 pub mod tags;
 
 pub use commands::run;
@@ -86,6 +90,41 @@ pub fn source(item: &Item) -> Option<String> {
     })
 }
 
+/// Turn a title or stored name into a single path segment.
+fn safe_file_name(name: &str) -> String {
+    let safe: String = name
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' => '_',
+            ch if ch.is_control() => '_',
+            ch => ch,
+        })
+        .collect();
+    if matches!(safe.as_str(), "" | "." | "..") {
+        "item".into()
+    } else {
+        safe
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    let mut size = bytes as f64;
+    let mut unit = "B";
+    for next in ["KiB", "MiB", "GiB"] {
+        if size < 1024.0 {
+            break;
+        }
+        size /= 1024.0;
+        unit = next;
+    }
+    if unit == "B" {
+        format!("{bytes} B")
+    } else {
+        format!("{size:.1} {unit}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +163,22 @@ mod tests {
         assert_eq!(type_label(&item(Kind::Fields, "Login", &[])), "login");
         let windows = item(Kind::Document, "", &["store/meta/source/C:/Users"]);
         assert_eq!(source(&windows).as_deref(), Some("C:/Users"));
+    }
+
+    #[test]
+    fn formats_names_and_sizes() {
+        assert_eq!(safe_file_name(" a/b:c\\d\n"), "a_b_c_d");
+        assert_eq!(safe_file_name("a\nb"), "a_b");
+        for empty in ["", " ", ".", ".."] {
+            assert_eq!(safe_file_name(empty), "item");
+        }
+        for (bytes, text) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1536, "1.5 KiB"),
+            (5 << 30, "5.0 GiB"),
+        ] {
+            assert_eq!(human_size(bytes), text);
+        }
     }
 }

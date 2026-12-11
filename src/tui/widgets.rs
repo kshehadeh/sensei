@@ -133,6 +133,22 @@ pub fn width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
+/// Marks the selected row of a list.
+pub fn selection_bar(active: bool) -> Span<'static> {
+    if active {
+        Span::styled("▌ ", theme().accent())
+    } else {
+        Span::raw("  ")
+    }
+}
+
+/// Replace control characters, which could disturb the terminal.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
 /// Truncate to `max` display cells on grapheme boundaries, ending with `…`.
 pub fn truncate(text: &str, max: usize) -> String {
     if width(text) <= max {
@@ -307,7 +323,6 @@ pub fn paste_line(text: &mut String, pasted: &str) {
 
 /// Like [`edit_text`] for multi-line fields. Plain Enter is left to the dialog
 /// so a stray line break never ends up in the text.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the Secrets tab"))]
 pub fn edit_multiline(text: &mut String, key: KeyEvent) {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let modified_enter = key.code == KeyCode::Enter
@@ -324,7 +339,6 @@ pub fn edit_multiline(text: &mut String, key: KeyEvent) {
 /// Append a paste to a multi-line field, or explain why it would be altered.
 /// Terminals send line breaks in a paste as carriage returns, so these are
 /// always normalized to line feeds.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the Secrets tab"))]
 pub fn paste_multiline(text: &mut String, pasted: &str) -> Result<(), &'static str> {
     let pasted = pasted.replace("\r\n", "\n").replace('\r', "\n");
     if pasted
@@ -359,7 +373,6 @@ fn wrap_rows(text: &str, columns: usize) -> Vec<String> {
 
 /// A labelled multi-line field that fills `area` and keeps its end in view.
 /// A masked field shows only that it has content, never its length.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the Secrets tab"))]
 pub fn text_area(
     frame: &mut Frame,
     area: Rect,

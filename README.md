@@ -308,9 +308,16 @@ sensei secrets setup
 sensei secrets status
 ```
 
+```sh
+sensei secrets keep ~/.env --name root-env --tag project/api   # on one computer
+sensei secrets pull root-env --to ~/.env                       # on another
+pbpaste | sensei secrets keep --text --name api-token
+sensei secrets pull api-token | pbcopy
+```
+
 This is being ported from [store](https://github.com/kshehadeh/store) in stages.
-So far Sensei can connect to a vault and list its items; use `store` to add and
-retrieve them. Both tools use the same items, so they can be used side by side.
+Both tools use the same items, so they can be used side by side. The browser,
+renaming, and editing are still only in `store`.
 
 | Command | What it does |
 | --- | --- |
@@ -318,12 +325,27 @@ retrieve them. Both tools use the same items, so they can be used side by side.
 | `setup --from-store` | Import connections and preferences from `store` without asking. |
 | `status` | Check settings, sign-in, and vault access. Exits nonzero if something is wrong. |
 | `list [--tag T]... [--json]` | List stored items. Never reads their contents. |
+| `keep PATH --name N [--tag T]... [--description D]` | Store a file, or a folder as a ZIP, replacing what was stored under that name. |
+| `keep --text --name N` | Store piped text, or ask for it with a hidden prompt. |
+| `pull [NAME] [--tag T]... [--id ID] [--to PATH]` | Retrieve an item. With nothing given, choose from the most recent. |
+| `pull NAME --field F`, `pull NAME --as-zip` | Read one field of a login or similar item, or save a folder's ZIP file. |
+| `delete NAME`, `delete --id ID` | Delete an item after you type `yes`. 1Password keeps it in Recently Deleted for 30 days. |
 | `connection add`, `list`, `default ID`, `remove ID` | Manage several vaults. |
 
 1Password may ask you to approve access the first time, in a window that can open
 behind others. Sensei waits for your answer and says so after a moment.
 
-Add `-c ID` to `status` or `list` to use a connection other than the default.
+Add `-c ID` to any command to use a connection other than the default.
+
+- **Storing:** `keep` replaces only items that it or `store` created, and stops if
+  the name belongs to anything else. Symlinks, special files, and folders over
+  4 GiB or 100,000 entries are refused. Descriptions are passed to `op` as
+  command arguments, which other programs on your computer can see, so keep
+  secrets out of them. Contents are never passed that way.
+- **Retrieving:** text and fields go to stdout exactly as stored, and messages go
+  to stderr. Files and folders need a path: `--to`, or the one you are asked for.
+  Nothing local is ever overwritten, restored files are private to you, and
+  Ctrl+C removes anything partly downloaded.
 
 Any item in the vault with a tag under `store/` is listed, whoever created it.
 `--tag project/api` means `store/project/api` and matches whole segments, so

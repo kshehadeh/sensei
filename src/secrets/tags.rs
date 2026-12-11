@@ -8,7 +8,11 @@ use anyhow::{Result, bail, ensure};
 
 pub const ROOT: &str = "store";
 pub const META_ROOT: &str = "store/meta";
+/// Marks items whose content Sensei and `store` may replace.
+pub const MANAGED: &str = "store/meta/managed/v1";
 pub const TYPE_FILE: &str = "file";
+pub const TYPE_FOLDER: &str = "folder";
+pub const TYPE_TEXT: &str = "text";
 
 /// Expand a short tag (`project/api`) to its full form (`store/project/api`).
 pub fn normalize(raw: &str) -> Result<String> {
@@ -37,6 +41,45 @@ pub fn normalize_all(raw: &[String]) -> Result<Vec<String>> {
         }
     }
     Ok(tags)
+}
+
+/// Normalize labels chosen by the user, refusing the ones kept automatically.
+pub fn normalize_labels(raw: &[String]) -> Result<Vec<String>> {
+    let labels = normalize_all(raw)?;
+    for label in &labels {
+        ensure!(
+            label != ROOT,
+            "Tag {label:?} is too broad; use a label such as project/api"
+        );
+        ensure!(
+            !is_meta(label),
+            "Tag {label:?} is reserved; tags under {META_ROOT}/ are set automatically"
+        );
+    }
+    Ok(labels)
+}
+
+/// Build `store/meta/<key>/<segments>`, or nothing if no segment has text.
+pub fn build<'a>(key: &str, segments: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let segments: Vec<String> = segments
+        .into_iter()
+        .map(|segment| segment.trim().replace([',', '/'], "_"))
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    (!segments.is_empty()).then(|| format!("{META_ROOT}/{key}/{}", segments.join("/")))
+}
+
+/// Keep every existing tag except automatic metadata, then add `groups`.
+pub fn merge(existing: &[String], groups: &[&[String]]) -> Vec<String> {
+    let mut tags: Vec<String> = existing
+        .iter()
+        .filter(|tag| !is_meta(tag))
+        .chain(groups.iter().copied().flatten())
+        .cloned()
+        .collect();
+    tags.sort_unstable();
+    tags.dedup();
+    tags
 }
 
 /// Whether `tag` equals `parent` or is nested beneath it, by whole segment.
@@ -144,5 +187,48 @@ mod tests {
         assert_eq!(meta_value(&item, "os"), None);
         assert_eq!(type_of(&item), Some("folder"));
         assert_eq!(short("store/project/api"), "project/api");
+    }
+
+    #[test]
+    fn user_labels_cannot_imitate_metadata() {
+        for bad in ["meta/type/file", "store/meta", "store"] {
+            assert!(normalize_labels(&tags(&[bad])).is_err(), "{bad}");
+        }
+        assert!(normalize_labels(&tags(&["metal"])).is_ok());
+    }
+
+    #[test]
+    fn merging_replaces_metadata_and_keeps_labels() {
+        let existing = tags(&[
+            "personal",
+            "store/team/web",
+            "store/meta/host/laptop",
+            "store/meta/type/file",
+        ]);
+        let merged = merge(
+            &existing,
+            &[
+                &tags(&["store/project/api", "personal"]),
+                &tags(&["store/meta/host/desktop"]),
+            ],
+        );
+        assert_eq!(
+            merged,
+            [
+                "personal",
+                "store/meta/host/desktop",
+                "store/project/api",
+                "store/team/web"
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_metadata_from_clean_segments() {
+        assert_eq!(
+            build("source", ["", "Users", "me", "a,b", ""]).unwrap(),
+            "store/meta/source/Users/me/a_b"
+        );
+        assert_eq!(build("host", [" "]), None);
     }
 }

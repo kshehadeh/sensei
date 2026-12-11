@@ -1416,21 +1416,13 @@ fn transcript_text(segments: &[Segment]) -> String {
         .join("\n")
 }
 
-fn selection_bar(active: bool) -> Span<'static> {
-    if active {
-        Span::styled("▌ ", theme().accent())
-    } else {
-        Span::raw("  ")
-    }
-}
-
 fn list_item(recording: &Recording, active: bool, columns: usize) -> ListItem<'static> {
     let theme = theme();
     let length = short_clock(recording.duration);
     let name_width = columns.saturating_sub(2 + width(&length) + 2);
     let name = truncate(&display_name(recording), name_width);
     let fill = columns.saturating_sub(2 + width(&name) + width(&length));
-    let mut meta = vec![selection_bar(active)];
+    let mut meta = vec![widgets::selection_bar(active)];
     if !recording.path.exists() {
         meta.push(Span::styled("✗ missing", theme.error()));
         meta.push(Span::styled(" · ", theme.muted()));
@@ -1446,7 +1438,7 @@ fn list_item(recording: &Recording, active: bool, columns: usize) -> ListItem<'s
     ));
     ListItem::new(vec![
         Line::from(vec![
-            selection_bar(active),
+            widgets::selection_bar(active),
             Span::styled(
                 name,
                 if active {

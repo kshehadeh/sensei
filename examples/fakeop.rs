@@ -264,6 +264,12 @@ fn run(args: Vec<String>) -> Result<String> {
         }
         "document get" => {
             let index = find(&state)?;
+            if std::env::var_os("FAKEOP_WAIT_DOWNLOAD").is_some() {
+                // Leave a partial file behind, like an interrupted download.
+                let partial = flag("--out-file").ok_or("missing --out-file")?;
+                fs::write(partial, "partial").map_err(|error| error.to_string())?;
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
             let content: Vec<u8> = state["items"][index]["content"]
                 .as_array()
                 .ok_or("item is not a document")?

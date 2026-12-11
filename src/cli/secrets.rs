@@ -1,4 +1,5 @@
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
+use std::path::PathBuf;
 
 #[derive(Debug, Args)]
 pub struct SecretsArgs {
@@ -21,6 +22,25 @@ pub enum SecretsCommand {
     },
     /// Check settings, sign-in, and vault access without changing anything
     Status,
+    /// Store a file, folder, or text, or replace what was stored under its name
+    ///
+    /// Text is read from standard input, or from a hidden prompt in a terminal.
+    /// Items that Sensei or store did not create are never replaced.
+    Keep(KeepArgs),
+    /// Retrieve an item by name, tags, or ID, or choose a recent one
+    ///
+    /// Text and fields are written to standard output exactly as stored. Files
+    /// and folders are saved to a new path; nothing local is ever overwritten.
+    Pull(PullArgs),
+    /// Delete a stored item after confirmation
+    #[command(group(ArgGroup::new("item").required(true).args(["name", "id"])))]
+    Delete {
+        /// Exact name of the item
+        name: Option<String>,
+        /// ID of the item, as shown by `list`
+        #[arg(long)]
+        id: Option<String>,
+    },
     /// List stored items without reading their contents
     List {
         /// Only items with this tag, such as project/api; repeat to require several
@@ -35,6 +55,46 @@ pub enum SecretsCommand {
         #[command(subcommand)]
         command: ConnectionCommand,
     },
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("content").required(true).args(["path", "text"])))]
+pub struct KeepArgs {
+    /// File or folder to store
+    pub path: Option<PathBuf>,
+    /// Store text instead of a path
+    #[arg(long)]
+    pub text: bool,
+    /// Name of the item in the vault
+    #[arg(short, long)]
+    pub name: String,
+    /// Label to add, such as project/api; repeat to add several
+    #[arg(short, long = "tag", value_name = "TAG", value_delimiter = ',')]
+    pub tags: Vec<String>,
+    /// Description to save with the item; do not include anything secret
+    #[arg(long)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct PullArgs {
+    /// Exact name of the item
+    pub name: Option<String>,
+    /// Only items with this tag; repeat to require several
+    #[arg(short, long = "tag", value_name = "TAG", value_delimiter = ',')]
+    pub tags: Vec<String>,
+    /// ID of the item, as shown by `list`
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Where to save; an existing folder receives the item inside it
+    #[arg(long, value_name = "PATH")]
+    pub to: Option<PathBuf>,
+    /// Save a folder as a ZIP file instead of extracting it
+    #[arg(long)]
+    pub as_zip: bool,
+    /// Field to read from an item such as a login: label, Section.label, or ID
+    #[arg(long)]
+    pub field: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

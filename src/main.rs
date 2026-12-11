@@ -2,6 +2,7 @@ use clap::Parser;
 use sensei::{
     catalog::Catalog,
     cli::{Cli, Command, KeyCommand, Reported},
+    secrets::Cancelled,
 };
 
 fn main() -> std::process::ExitCode {
@@ -33,6 +34,11 @@ fn main() -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
+            if error.is::<Cancelled>() {
+                eprintln!("{error}");
+                // The conventional exit code after Ctrl+C.
+                return std::process::ExitCode::from(130);
+            }
             if !error.is::<Reported>() {
                 eprintln!("sensei: {error:#}");
             }

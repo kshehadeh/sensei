@@ -1,8 +1,9 @@
 mod capture;
 mod feature;
+pub(crate) mod prompt;
 mod recording;
 mod theme;
-mod widgets;
+pub(crate) mod widgets;
 
 use anyhow::{Context, Result, ensure};
 use crossterm::{

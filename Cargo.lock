@@ -1990,6 +1990,7 @@ dependencies = [
  "dirs",
  "flate2",
  "fs4",
+ "gethostname",
  "hound",
  "keyring",
  "objc2",

@@ -2,21 +2,27 @@
 //! stdout carries only a command's results.
 
 use super::provider::SetupUi;
+use crate::tui::{prompt, widgets::printable};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{self, BufRead, IsTerminal, Write};
+use zeroize::Zeroizing;
 
 pub struct Console {
     input: Box<dyn BufRead>,
     output: Box<dyn Write>,
     interactive: bool,
+    /// Whether full-screen prompts can be shown.
+    terminal: bool,
 }
 
 impl Console {
     /// Use stdin and stderr. `SENSEI_SECRETS_INTERACTIVE=1` allows prompts
     /// when stdin is not a terminal.
     pub fn new() -> Self {
+        let typed = io::stdin().is_terminal();
         Self {
-            interactive: io::stdin().is_terminal()
+            terminal: typed && io::stderr().is_terminal(),
+            interactive: typed
                 || std::env::var_os("SENSEI_SECRETS_INTERACTIVE").is_some_and(|value| value == "1"),
             input: Box::new(io::stdin().lock()),
             output: Box::new(io::stderr()),
@@ -36,6 +42,40 @@ impl Console {
             .context("Cannot read input")?;
         ensure!(count > 0, "No input received");
         Ok(line.trim().into())
+    }
+
+    /// Ask for a line of text. An empty answer means `default`.
+    pub fn ask(&mut self, question: &str, default: &str) -> Result<String> {
+        ensure!(self.interactive, "An answer needs a terminal: {question}");
+        if self.terminal {
+            return prompt::line(question, default);
+        }
+        write!(
+            self.output,
+            "{} [{}]: ",
+            printable(question),
+            printable(default)
+        )?;
+        let answer = self.read_line()?;
+        Ok(if answer.is_empty() {
+            default.into()
+        } else {
+            answer
+        })
+    }
+
+    /// Read text to store: from a hidden prompt, or everything piped in.
+    pub fn read_text(&mut self, question: &str) -> Result<Zeroizing<String>> {
+        if self.terminal {
+            return prompt::secret(question);
+        }
+        let mut data = Zeroizing::new(vec![]);
+        self.input
+            .read_to_end(&mut data)
+            .context("Cannot read input")?;
+        let text = std::str::from_utf8(&data)
+            .context("Text must be valid UTF-8; store binary data as a file instead")?;
+        Ok(Zeroizing::new(text.into()))
     }
 
     /// Ask a yes or no question. Enter means yes.
@@ -61,6 +101,12 @@ impl SetupUi for Console {
             self.interactive,
             "{prompt}: a choice is needed, but the terminal is not interactive. Use command options instead"
         );
+        ensure!(!options.is_empty(), "There is nothing to choose from");
+        if self.terminal {
+            let index = prompt::choose(prompt, options)?;
+            writeln!(self.output, "{prompt}: {}", printable(&options[index]))?;
+            return Ok(index);
+        }
         writeln!(self.output, "{prompt}:")?;
         for (index, option) in options.iter().enumerate() {
             writeln!(self.output, "  {}) {}", index + 1, printable(option))?;
@@ -82,13 +128,6 @@ impl SetupUi for Console {
     }
 }
 
-/// Vault text can hold control characters that would disturb the terminal.
-pub fn printable(text: &str) -> String {
-    text.chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +137,7 @@ mod tests {
             input: Box::new(input.as_bytes()),
             output: Box::new(io::sink()),
             interactive,
+            terminal: false,
         }
     }
 
@@ -127,7 +167,11 @@ mod tests {
     }
 
     #[test]
-    fn control_characters_are_not_printed() {
-        assert_eq!(printable("a\x1b[31m\nb"), "a [31m b");
+    fn answers_and_piped_text() {
+        assert_eq!(console("\n", true).ask("To", "./x").unwrap(), "./x");
+        assert_eq!(console(" y \n", true).ask("To", "./x").unwrap(), "y");
+        assert!(console("y\n", false).ask("To", "./x").is_err());
+        let text = console("a\r\nb\n\n", false).read_text("?").unwrap();
+        assert_eq!(*text, "a\r\nb\n\n");
     }
 }

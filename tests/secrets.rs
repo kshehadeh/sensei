@@ -12,6 +12,7 @@ use std::{
     io::{BufRead, BufReader, Cursor, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 /// A vault and one computer's home folder.
@@ -44,6 +45,7 @@ impl World {
             fs::copy(&built, &op).unwrap();
         }
         fs::create_dir(dir.path().join("home")).unwrap();
+        fs::create_dir(dir.path().join("tmp")).unwrap();
         let world = Self { dir, op };
         world.write_vault(json!([]));
         world
@@ -88,6 +90,8 @@ impl World {
             .env("SENSEI_SECRETS_CONFIG", self.path("secrets.json"))
             .env("SENSEI_SECRETS_OP_BIN", &self.op)
             .env("STORE_CONFIG", self.path("store.json"))
+            .env("SENSEI_SECRETS_HOSTNAME", "Laptop.local")
+            .env("TMPDIR", self.path("tmp"))
             .env_remove("SENSEI_SECRETS_INTERACTIVE")
             .env_remove("OP_SERVICE_ACCOUNT_TOKEN")
             .env_remove("FAKEOP_SIGNED_OUT")
@@ -108,6 +112,39 @@ impl World {
             stdout: String::from_utf8(output.stdout).unwrap(),
             stderr: String::from_utf8(output.stderr).unwrap(),
             ok: output.status.success(),
+        }
+    }
+
+    /// Answer prompts, or supply piped text to a command that asks nothing.
+    fn answer(&self, args: &[&str], input: &str) -> Output {
+        let output = self.run(args, Some(input), &[]);
+        assert!(output.ok, "{args:?}\n{}\n{}", output.stdout, output.stderr);
+        output
+    }
+
+    fn home(&self, name: &str) -> PathBuf {
+        self.path("home").join(name)
+    }
+
+    fn item(&self, title: &str) -> Value {
+        let items = self.items();
+        let mut matches = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["title"] == title);
+        let item = matches.next().unwrap_or_else(|| panic!("no item {title}"));
+        assert!(matches.next().is_none(), "several items named {title}");
+        item.clone()
+    }
+
+    /// Nothing temporary may be left beside restored content or elsewhere.
+    fn assert_clean(&self) {
+        for folder in ["home", "tmp"] {
+            for entry in fs::read_dir(self.path(folder)).unwrap() {
+                let name = entry.unwrap().file_name();
+                assert!(!name.to_string_lossy().starts_with(".sensei-"), "{name:?}");
+            }
         }
     }
 
@@ -253,7 +290,10 @@ fn manages_several_connections() {
         ]
     );
     let status = world.ok(&["status", "-c", "work"]);
-    assert!(status.contains("connection \"work\""), "{status}");
+    assert!(
+        status.contains("Configuration: work: 1Password"),
+        "{status}"
+    );
     world.fails(&["list", "--connection", "nope"], "Unknown connection");
     world.ok(&["connection", "default", "work"]);
     let removed = world.ok(&["connection", "remove", "work"]);
@@ -446,4 +486,311 @@ fn adapter_round_trips_content() {
     assert_eq!(discover(vault.as_ref(), &[]).unwrap().len(), 1);
     let error = format!("{:#}", vault.get_item(&id).unwrap_err());
     assert!(error.starts_with("op item get:"), "{error}");
+}
+
+fn has_tag(item: &Value, tag: &str) -> bool {
+    let tags = item["tags"].as_array().unwrap();
+    tags.iter().any(|known| known == tag)
+}
+
+fn bytes(item: &Value) -> Vec<u8> {
+    serde_json::from_value(item["content"].clone()).unwrap()
+}
+
+fn set_up() -> World {
+    let world = World::new();
+    world.ok(&["setup", "--vault", "Shared"]);
+    world
+}
+
+#[test]
+fn files_round_trip_and_never_replace_local_ones() {
+    let world = set_up();
+    let source = world.home(".env");
+    fs::write(&source, "S3CRET=1\n").unwrap();
+    let args = ["keep", ".env", "--name", "root-env"];
+    let created = world.ok(&[
+        &args[..],
+        &["-t", "project/api", "--description", "Settings"],
+    ]
+    .concat());
+    assert!(
+        created.starts_with("Created \"root-env\" (file, 9 B) in 1Password"),
+        "{created}"
+    );
+    let item = world.item("root-env");
+    assert_eq!(item["file_name"], ".env");
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    for tag in [
+        "store/meta/managed/v1",
+        "store/meta/type/file",
+        "store/meta/host/laptop",
+        "store/project/api",
+        &format!("store/meta/os/{os}"),
+    ] {
+        assert!(has_tag(&item, tag), "missing {tag} in {}", item["tags"]);
+    }
+    assert!(item["tags"].to_string().contains("store/meta/source/"));
+
+    // Labels added elsewhere and the description survive an update.
+    let mut items = world.items();
+    items[0]["tags"]
+        .as_array_mut()
+        .unwrap()
+        .push("personal".into());
+    world.write_vault(items);
+    fs::write(&source, "S3CRET=2\n").unwrap();
+    assert!(world.ok(&args).starts_with("Updated"));
+    let updated = world.item("root-env");
+    assert_eq!(updated["id"], item["id"]);
+    assert_eq!(bytes(&updated), b"S3CRET=2\n");
+    assert!(has_tag(&updated, "personal") && has_tag(&updated, "store/project/api"));
+    assert_eq!(updated["fields"][0]["value"], "Settings");
+
+    // Nothing at the destination is ever replaced.
+    world.fails(&["pull", "root-env", "--to", "."], "already exists");
+    world.fails(&["pull", "root-env", "--to", ".env"], "already exists");
+    world.fails(&["pull", "root-env", "--to", "no/where"], "does not exist");
+    world.fails(&["pull", "root-env"], "--to PATH is needed");
+    let pulled = world.run(&["pull", "root-env", "--to", "copy"], None, &[]);
+    assert!(pulled.ok && pulled.stdout.is_empty(), "{}", pulled.stderr);
+    assert_eq!(fs::read(world.home("copy")).unwrap(), b"S3CRET=2\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(world.home("copy")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+    }
+    fs::remove_file(&source).unwrap();
+    let asked = world.answer(&["pull", "root-env"], "\n");
+    assert!(asked.stderr.contains("Save file to [."), "{}", asked.stderr);
+    assert_eq!(fs::read(&source).unwrap(), b"S3CRET=2\n");
+    world.assert_clean();
+    assert!(!world.calls().contains("S3CRET"));
+}
+
+#[test]
+fn folders_round_trip() {
+    let world = set_up();
+    let project = world.home("proj");
+    fs::create_dir_all(project.join("sub/empty")).unwrap();
+    fs::write(project.join(".hidden"), "h").unwrap();
+    fs::write(project.join("sub/data.bin"), [0, 159, 146, 150]).unwrap();
+    world.ok(&["keep", "proj/", "--name", "project"]);
+    let item = world.item("project");
+    assert_eq!(item["file_name"], "proj.zip");
+    assert!(has_tag(&item, "store/meta/type/folder"));
+    world.ok(&["pull", "project", "--to", "restored"]);
+    assert_eq!(fs::read(world.home("restored/.hidden")).unwrap(), b"h");
+    assert_eq!(
+        fs::read(world.home("restored/sub/data.bin")).unwrap(),
+        [0, 159, 146, 150]
+    );
+    assert!(world.home("restored/sub/empty").is_dir());
+    // An existing folder is a container, never something to merge with.
+    world.ok(&["pull", "project", "--to", "restored"]);
+    assert!(world.home("restored/proj/.hidden").is_file());
+    world.fails(&["pull", "project", "--to", "restored"], "already exists");
+    world.ok(&["pull", "project", "--as-zip", "--to", "x.zip"]);
+    assert!(fs::read(world.home("x.zip")).unwrap().starts_with(b"PK"));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/hosts", project.join("link")).unwrap();
+        world.fails(&["keep", "proj", "--name", "bad"], "symlinks");
+    }
+    // A damaged or hostile archive leaves nothing behind.
+    let mut items = world.items();
+    items[0]["content"] = json!(b"not a zip");
+    world.write_vault(items);
+    world.fails(&["pull", "project", "--to", "broken"], "Cannot restore");
+    assert!(!world.home("broken").exists());
+    assert_eq!(world.items().as_array().unwrap().len(), 1);
+    world.assert_clean();
+}
+
+#[test]
+fn text_is_kept_exactly_and_stays_out_of_arguments() {
+    let world = set_up();
+    let keep = ["keep", "--text", "--name", "token"];
+    assert!(
+        world
+            .answer(&keep, "s3cr3t\r\n\n")
+            .stdout
+            .contains("(text, 9 B)")
+    );
+    let item = world.item("token");
+    assert_eq!(item["category"], "SECURE_NOTE");
+    assert!(!item["tags"].to_string().contains("meta/source"));
+    assert_eq!(world.ok(&["pull", "token"]), "s3cr3t\r\n\n");
+    world.answer(&keep, "s3cr3t-2");
+    assert_eq!(world.item("token")["id"], item["id"]);
+    assert_eq!(world.ok(&["pull", "token"]), "s3cr3t-2");
+    let saved = world.run(&["pull", "token", "--to", "."], None, &[]);
+    assert!(saved.ok && saved.stdout.is_empty(), "{}", saved.stderr);
+    assert_eq!(fs::read(world.home("token.txt")).unwrap(), b"s3cr3t-2");
+
+    world.fails(&["keep", "--text", "--name", "empty"], "No text");
+    world.fails(&["keep", "--name", "x"], "required");
+    world.fails(&["keep", "a", "--text", "--name", "x"], "cannot be used");
+    world.fails(&["keep", "missing", "--name", "x"], "does not exist");
+    world.fails(
+        &["keep", "missing", "--name", "x", "-t", "meta/type/file"],
+        "reserved",
+    );
+    assert_eq!(world.items().as_array().unwrap().len(), 1);
+    world.assert_clean();
+    assert!(!world.calls().contains("s3cr3t"));
+}
+
+#[test]
+fn keep_never_replaces_other_items() {
+    let world = set_up();
+    let managed = json!(["store/meta/managed/v1", "store/meta/type/text"]);
+    let item = |id: &str, title: &str, category: &str, tags: &Value| {
+        json!({"id": id, "title": title, "category": category, "vault": "vshared",
+            "tags": tags, "content": b"old", "file_name": "old.txt"})
+    };
+    let items = json!([
+        item("i1", "login", "LOGIN", &managed),
+        item("i2", "plain", "DOCUMENT", &json!(["store/project"])),
+        item("i3", "untagged", "SECURE_NOTE", &json!([])),
+        item("i4", "dup", "DOCUMENT", &managed),
+        item("i5", "dup", "DOCUMENT", &managed),
+        item("i6", "note", "SECURE_NOTE", &managed),
+        item("i7", "legacy", "DOCUMENT", &managed),
+    ]);
+    world.write_vault(items.clone());
+    fs::write(world.home("f"), "new").unwrap();
+    for (name, reason) in [
+        ("login", "did not create"),
+        ("plain", "did not create"),
+        ("untagged", "did not create"),
+        ("dup", "2 items"),
+        ("note", "holds text"),
+    ] {
+        world.fails(&["keep", "f", "--name", name], reason);
+    }
+    assert_eq!(world.items(), items);
+    // Text saved as a document by an old version of store stays one.
+    world.answer(&["keep", "--text", "--name", "legacy"], "new text");
+    let legacy = world.item("legacy");
+    assert_eq!(
+        (&legacy["id"], &legacy["category"]),
+        (&json!("i7"), &json!("DOCUMENT"))
+    );
+    assert_eq!(world.ok(&["pull", "legacy"]), "new text");
+}
+
+#[test]
+fn pulls_by_tag_field_and_choice() {
+    let world = set_up();
+    world.write_vault(json!([
+        {"id": "i1", "title": "API Login", "category": "LOGIN", "vault": "vshared",
+            "tags": ["store/project/api"], "updated_at": "2026-01-01T00:00:00Z", "fields": [
+            {"id": "username", "type": "STRING", "label": "username", "value": "svc"},
+            {"id": "password", "type": "CONCEALED", "label": "password", "value": "hunter2"},
+            {"id": "h", "type": "STRING", "label": "host", "value": "db", "section": {"label": "Server"}}]},
+        {"id": "i2", "title": "API Notes", "category": "SECURE_NOTE", "vault": "vshared",
+            "tags": ["store/project/api", "store/notes"], "updated_at": "2026-02-01T00:00:00Z",
+            "fields": [{"id": "notesPlain", "purpose": "NOTES", "value": "line1\nline2"}]},
+        {"id": "i3", "title": "Other", "category": "LOGIN", "vault": "vshared", "tags": []},
+    ]));
+    let ambiguous = world.run(&["pull", "--tag", "project"], None, &[]);
+    assert!(!ambiguous.ok && ambiguous.stderr.contains("2 items match tag project"));
+    assert!(ambiguous.stderr.contains("--id") && ambiguous.stderr.contains("(i2)"));
+    assert_eq!(world.ok(&["pull", "-t", "notes"]), "line1\nline2");
+    // With no query, the newest item comes first and must still be chosen.
+    let recent = world.answer(&["pull"], "1\n");
+    assert_eq!(recent.stdout, "line1\nline2");
+    assert!(recent.stderr.contains("1) API Notes"), "{}", recent.stderr);
+    world.fails(&["pull"], "Specify a name");
+
+    let unclear = world.run(&["pull", "API Login"], None, &[]);
+    assert!(!unclear.ok && unclear.stderr.contains("username, password, Server.host"));
+    assert!(!unclear.stderr.contains("hunter2"));
+    assert_eq!(
+        world.ok(&["pull", "API Login", "--field", "password"]),
+        "hunter2"
+    );
+    assert_eq!(
+        world.ok(&["pull", "API Login", "--field", "server.HOST"]),
+        "db"
+    );
+    assert_eq!(world.answer(&["pull", "--id", "i1"], "1\n").stdout, "svc");
+    world.fails(&["pull", "API Login", "--field", "pin"], "no field");
+    world.fails(&["pull", "API Notes", "--field", "x"], "applies only");
+    world.fails(&["pull", "API Notes", "--as-zip"], "only to folders");
+    world.fails(&["pull", "Other"], "No stored item matches");
+    world.fails(&["pull", "--id", "i3"], "has no store/ tag");
+    world.fails(&["pull", "Other", "--id", "i1"], "does not match");
+}
+
+#[test]
+fn delete_needs_a_typed_confirmation() {
+    let world = set_up();
+    world.write_vault(json!([
+        {"id": "i1", "title": "old", "category": "LOGIN", "vault": "vshared", "tags": ["store/x"]},
+        {"id": "i2", "title": "mine", "category": "LOGIN", "vault": "vshared", "tags": []},
+    ]));
+    world.fails(&["delete", "old"], "confirmation");
+    world.fails(&["delete"], "required");
+    for answer in ["\n", "y\n", "no\n"] {
+        let kept = world.answer(&["delete", "old"], answer);
+        assert!(
+            kept.stderr.contains("Nothing was deleted"),
+            "{}",
+            kept.stderr
+        );
+        assert!(kept.stderr.contains("(i1)"));
+    }
+    let untagged = world.run(&["delete", "--id", "i2"], Some("yes\n"), &[]);
+    assert!(!untagged.ok && untagged.stderr.contains("cannot be deleted"));
+    assert_eq!(world.items().as_array().unwrap().len(), 2);
+    world.answer(&["delete", "old"], "YES\n");
+    let items = world.items();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["id"], "i2");
+}
+
+/// Ctrl+C while a secret is being downloaded must not leave part of it on disk.
+#[cfg(unix)]
+#[test]
+fn interrupting_a_pull_removes_partial_content() {
+    let world = set_up();
+    fs::write(world.home("f"), "data").unwrap();
+    world.ok(&["keep", "f", "--name", "file"]);
+    let child = Command::new(env!("CARGO_BIN_EXE_sensei"))
+        .args(["secrets", "pull", "file", "--to"])
+        .arg(world.home("out"))
+        .env("SENSEI_SECRETS_CONFIG", world.path("secrets.json"))
+        .env("SENSEI_SECRETS_OP_BIN", &world.op)
+        .env("FAKEOP_WAIT_DOWNLOAD", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let staged = || {
+        fs::read_dir(world.path("home"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.join("payload").is_file())
+    };
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while staged().is_none() {
+        assert!(Instant::now() < deadline, "the download did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let interrupted = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status();
+    assert!(interrupted.unwrap().success());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Canceled"));
+    assert!(staged().is_none() && !world.home("out").exists());
+    world.assert_clean();
 }
