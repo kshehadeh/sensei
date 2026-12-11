@@ -2,7 +2,7 @@
 
 mod commands;
 pub mod config;
-mod notion;
+pub(crate) mod notion;
 pub mod provider;
 
 pub use commands::run;

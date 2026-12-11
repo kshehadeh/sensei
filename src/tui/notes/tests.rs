@@ -1,4 +1,4 @@
-use super::{Book, NotesTab, OpenNotes};
+use super::{Book, Connection, Modal, NotesTab, OpenNotes, notion, root::RootPicker};
 use crate::notes::Summary;
 use crate::notes::provider::{Check, Note, Provider};
 use crate::process::{Cancelled, Control};
@@ -163,12 +163,12 @@ fn tab() -> (Arc<Mutex<Memory>>, NotesTab) {
                 control,
             }))
         });
-        Ok(Some(Book {
+        Ok(Some(Connection::Book(Book {
             provider: "Notes",
             deletion: "Notes keeps deleted notes in Recently Deleted for 30 days.",
             location: "Notion database \"Sensei\"".into(),
             open,
-        }))
+        })))
     };
     (memory, tab)
 }
@@ -320,6 +320,53 @@ fn explains_when_notes_are_not_set_up_or_unreachable() {
     let shown = screen(&mut tab, 80, 20);
     assert!(shown.contains("not answering"), "{shown}");
     assert!(shown.contains("Try again"), "{shown}");
+}
+
+#[test]
+fn a_token_only_connection_explains_why_there_are_no_notes() {
+    let mut tab = NotesTab::new(Some("work".into()));
+    tab.connect = |id| Ok(Some(Connection::NeedsRoot(id.unwrap().into())));
+    tab.activate();
+
+    let shown = screen(&mut tab, 80, 20);
+    assert!(shown.contains("Choose root page"), "{shown}");
+    assert!(shown.contains("No notes are shown"), "{shown}");
+    assert!(shown.contains("notes database"), "{shown}");
+    assert!(tab.running.is_none());
+    assert!(!tab.has_modal());
+}
+
+#[test]
+fn root_picker_explains_missing_access_and_can_be_dismissed() {
+    let mut tab = NotesTab::new(None);
+    tab.modal = Some(Modal::Root(RootPicker::default()));
+    let shown = screen(&mut tab, 50, 18);
+    assert!(shown.contains("Choose a Notion root page"), "{shown}");
+    assert!(shown.contains("No Notion pages are shared"), "{shown}");
+    assert!(shown.contains("Press r to reload"), "{shown}");
+    assert!(
+        !tab.hints()
+            .0
+            .iter()
+            .any(|(_, action)| *action == "use as root")
+    );
+
+    tab.finish(Ok(super::Done::RootPages(vec![
+        notion::RootPage {
+            id: "a".into(),
+            title: "Personal".into(),
+        },
+        notion::RootPage {
+            id: "b".into(),
+            title: "Work".into(),
+        },
+    ])));
+    press(&mut tab, KeyCode::Down);
+    let shown = screen(&mut tab, 50, 18);
+    assert!(shown.contains("› Work"), "{shown}");
+    press(&mut tab, KeyCode::Esc);
+    assert!(!tab.has_modal());
+    assert!(!tab.take_quit_request());
 }
 
 #[test]

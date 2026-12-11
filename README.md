@@ -473,8 +473,10 @@ sensei notes list
 ```
 
 The token is saved in the encrypted catalog with the connection, even when no
-page has been shared yet. Share a page with the integration and run
-`sensei notes setup` again; that run uses the saved token.
+page has been shared yet. Share a page with the integration, then open
+`sensei notes` and press Enter on **Choose root page**. The picker lists pages
+the integration can access; select one to create the `Sensei` database under it.
+You can also run `sensei notes setup` again using the saved token.
 `SENSEI_NOTION_TOKEN` supplies it for one run and is not written. The catalog
 key stays in the system credential store. The catalog also stores the page,
 database, and data source ids. Note text is never stored.
@@ -490,7 +492,7 @@ markdown is read when you open a note and forgotten when you close it.
 
 | Key | Action |
 | --- | --- |
-| Enter | Read the selected note |
+| Enter | Read the selected note, or open the root page picker if setup is incomplete |
 | c | Copy the markdown while reading it |
 | n | Create a note |
 | e | Edit the selected note |

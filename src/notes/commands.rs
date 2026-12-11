@@ -2,7 +2,9 @@
 
 use super::{
     config::{Config, Connection, validate_id},
-    definition, describe, local_time, open,
+    definition, describe, local_time,
+    notion::database_ready,
+    open,
     provider::{self, Check, Note, PROVIDERS, Preset, Provider, Summary},
     sort,
 };
@@ -107,18 +109,11 @@ impl Session {
 /// A Notion connection whose token is saved but whose database is not.
 fn unfinished(config: &Config) -> Option<String> {
     let connection = config.connections.get(&config.default)?;
-    if connection.provider == "notion" && !database_ready(connection) {
+    if connection.provider == "notion" && !database_ready(&connection.settings) {
         Some(config.default.clone())
     } else {
         None
     }
-}
-
-fn database_ready(connection: &Connection) -> bool {
-    connection
-        .settings
-        .get("database_id")
-        .is_some_and(|id| !id.is_empty())
 }
 
 fn update_config(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<Config> {
@@ -163,7 +158,7 @@ fn add_connection(console: &mut Console, args: ConnectArgs) -> Result<()> {
             .cloned();
         // A finished connection keeps its notes. Setup only replaces its token.
         let existing = saved
-            .filter(|connection| database_ready(connection))
+            .filter(|connection| database_ready(&connection.settings))
             .map(|connection| {
                 let mut settings = connection.settings.clone();
                 settings.remove("token");

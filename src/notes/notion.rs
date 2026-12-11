@@ -6,7 +6,10 @@
 //! overrides it for one run and is not written. `SENSEI_NOTION_URL` replaces
 //! the API host so tests never call Notion.
 
-use super::provider::{Check, Definition, Note, Preset, Provider, Settings, SetupUi, Summary};
+use super::{
+    config::Config,
+    provider::{Check, Definition, Note, Preset, Provider, Settings, SetupUi, Summary},
+};
 use crate::process::Control;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -220,11 +223,20 @@ impl Client {
 }
 
 fn describe_connection(settings: &Settings) -> String {
-    if settings.get("database_id").is_some_and(|id| !id.is_empty()) {
+    if database_ready(settings) {
         format!("Notion database {DATABASE:?}")
     } else {
         "Notion (token saved, no page yet)".into()
     }
+}
+
+pub(crate) fn database_ready(settings: &Settings) -> bool {
+    settings.get("database_id").is_some_and(|id| !id.is_empty())
+}
+
+pub(crate) fn needs_root(settings: &Settings) -> bool {
+    !database_ready(settings)
+        && (settings.get(TOKEN).is_some_and(|token| !token.is_empty()) || env_token().is_some())
 }
 
 fn token_prompt() -> String {
@@ -271,6 +283,14 @@ fn setup(ui: &mut dyn SetupUi, preset: &Preset, control: &Control) -> Result<Set
             }
         },
     };
+    let settings = create_database(&client, &preset.connection_id, &parent)?;
+    ui.info(&format!(
+        "Created a database named {DATABASE:?}. Sensei shows only the pages in it."
+    ));
+    Ok(remember(settings, stored))
+}
+
+fn create_database(client: &Client, connection_id: &str, parent: &str) -> Result<Settings> {
     let created = client
         .call(
             "POST",
@@ -294,18 +314,39 @@ fn setup(ui: &mut dyn SetupUi, preset: &Preset, control: &Control) -> Result<Set
         .as_str()
         .context("Notion did not return an id for the Sensei database")?
         .to_string();
-    ui.info(&format!(
-        "Created a database named {DATABASE:?}. Sensei shows only the pages in it."
-    ));
-    Ok(remember(
-        Settings::from([
-            ("connection_id".into(), preset.connection_id.clone()),
-            ("parent_id".into(), parent),
-            ("database_id".into(), database),
-            ("data_source_id".into(), data_source),
-        ]),
-        stored,
-    ))
+    Ok(Settings::from([
+        ("connection_id".into(), connection_id.into()),
+        ("parent_id".into(), parent.into()),
+        ("database_id".into(), database),
+        ("data_source_id".into(), data_source),
+    ]))
+}
+
+pub(crate) fn set_root(id: &str, parent: &str, control: Control) -> Result<()> {
+    let connection = pending_connection(&Config::open()?, id)?.clone();
+    let client = Client::with_token(load_token(&connection.settings, id)?, control);
+    let settings = create_database(&client, id, parent)?;
+    let save = || {
+        let mut config = Config::open()?;
+        let mut current = pending_connection(&config, id)?.clone();
+        ensure!(
+            current == connection,
+            "The Notion connection changed during setup"
+        );
+        current.settings.extend(settings);
+        config.replace(id, current)?;
+        config.save()
+    };
+    save().context("The Sensei database was created in Notion, but the catalog could not save it")
+}
+
+fn pending_connection<'a>(config: &'a Config, id: &str) -> Result<&'a super::config::Connection> {
+    let (_, connection) = config.select(Some(id))?;
+    ensure!(
+        connection.provider == DEFINITION.name && !database_ready(&connection.settings),
+        "This connection already has a notes database or is no longer a Notion connection"
+    );
+    Ok(connection)
 }
 
 /// Ask for a new token for a connection that already has its database, and
@@ -345,42 +386,84 @@ fn replace_token(
 
 /// `Ok(None)` when the integration cannot see a page yet. The token stays saved.
 fn choose_parent(ui: &mut dyn SetupUi, client: &Client) -> Result<Option<String>> {
-    let found = client.call(
-        "POST",
-        "/v1/search",
-        Some(&json!({
-            "filter": {"property": "object", "value": "page"},
-            "page_size": 100
-        })),
-    )?;
-    if found["has_more"].as_bool() == Some(true) {
+    let (mut choices, next) = search_pages(client, None)?;
+    if next.is_some() {
         ui.info(
             "Notion has more shared pages than this list. Pass --parent PAGE for a page that is not listed.",
         );
     }
-    let pages = found["results"]
-        .as_array()
-        .context("Cannot list Notion pages")?;
-    let mut choices: Vec<(String, String)> = pages
-        .iter()
-        .filter_map(|page| {
-            let id = page["id"].as_str()?.to_string();
-            Some((id, page_title(page)))
-        })
-        .collect();
     if choices.is_empty() {
         return Ok(None);
     }
     if choices.len() == 1 {
-        ui.info(&format!("Using the only shared page, {:?}.", choices[0].1));
-        return Ok(Some(choices.remove(0).0));
+        ui.info(&format!(
+            "Using the only shared page, {:?}.",
+            choices[0].title
+        ));
+        return Ok(Some(choices.remove(0).id));
     }
-    let labels: Vec<String> = choices.iter().map(|(_, title)| title.clone()).collect();
+    let labels: Vec<String> = choices.iter().map(|page| page.title.clone()).collect();
     let index = ui.choose(
         "Select the page that will hold the Sensei database",
         &labels,
     )?;
-    Ok(Some(choices.remove(index).0))
+    Ok(Some(choices.remove(index).id))
+}
+
+pub(crate) struct RootPage {
+    pub id: String,
+    pub title: String,
+}
+
+pub(crate) fn root_pages(id: &str, control: Control) -> Result<Vec<RootPage>> {
+    let config = Config::open()?;
+    let connection = pending_connection(&config, id)?;
+    let client = Client::with_token(load_token(&connection.settings, id)?, control);
+    let mut pages = Vec::new();
+    let mut cursor = None;
+    loop {
+        let (batch, next) = search_pages(&client, cursor.as_deref())?;
+        pages.extend(batch);
+        if next.is_none() {
+            break;
+        }
+        cursor = next;
+    }
+    pages.sort_by_cached_key(|page| page.title.to_lowercase());
+    Ok(pages)
+}
+
+fn search_pages(client: &Client, cursor: Option<&str>) -> Result<(Vec<RootPage>, Option<String>)> {
+    let mut query = json!({
+        "filter": {"property": "object", "value": "page"},
+        "page_size": 100
+    });
+    if let Some(cursor) = cursor {
+        query["start_cursor"] = json!(cursor);
+    }
+    let found = client.call("POST", "/v1/search", Some(&query))?;
+    let pages = found["results"]
+        .as_array()
+        .context("Cannot list Notion pages")?;
+    let choices = pages
+        .iter()
+        .filter_map(|page| {
+            Some(RootPage {
+                id: page["id"].as_str()?.into(),
+                title: page_title(page),
+            })
+        })
+        .collect();
+    let next = if found["has_more"].as_bool() == Some(true) {
+        let next = found["next_cursor"]
+            .as_str()
+            .filter(|next| !next.is_empty() && Some(*next) != cursor)
+            .context("Notion did not return the next page of search results")?;
+        Some(next.into())
+    } else {
+        None
+    };
+    Ok((choices, next))
 }
 
 fn page_title(page: &Value) -> String {
