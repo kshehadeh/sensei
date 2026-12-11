@@ -157,14 +157,29 @@ impl RecordingTab {
         Self::with_catalog(catalog)
     }
 
+    /// A library tab with color and a named microphone, for help screenshots.
+    #[cfg(feature = "screenshots")]
+    pub(crate) fn for_shots(catalog: Catalog) -> Self {
+        let mut tab = Self::with_catalog(catalog);
+        tab.speech_unavailable = None;
+        tab.detect_mic = || Mic::Available("MacBook Pro Microphone".into());
+        tab
+    }
+
+    /// Reload the catalog without scanning the real recordings folder.
+    #[cfg(feature = "screenshots")]
+    pub(crate) fn reload_shots(&mut self) -> Result<()> {
+        self.refresh(false)
+    }
+
     #[cfg(test)]
     pub(super) fn notify_for_tests(&mut self, tone: Tone, text: &str) {
         self.notify(tone, text);
     }
 
     /// Start a fixture capture that runs until it is stopped.
-    #[cfg(test)]
-    pub(super) fn record_for_tests(&mut self) {
+    #[cfg(any(test, feature = "screenshots"))]
+    pub(crate) fn record_for_tests(&mut self) {
         self.start_session = |_| {
             Session::spawn(|stop, mut emit| {
                 emit(Event::Progress(Duration::from_secs(5)));

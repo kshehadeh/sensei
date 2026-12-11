@@ -4,6 +4,8 @@ mod feature;
 pub(crate) mod prompt;
 mod recording;
 mod secrets;
+#[cfg(feature = "screenshots")]
+mod shots;
 mod theme;
 pub(crate) mod widgets;
 
@@ -141,6 +143,12 @@ impl Workspace {
         }
         Ok(())
     }
+}
+
+/// Render help-site screenshots of the workspace into `dir`.
+#[cfg(feature = "screenshots")]
+pub fn render_help_screenshots(dir: &std::path::Path) -> Result<()> {
+    shots::render(dir)
 }
 
 /// Open the workspace on the Recording tab.

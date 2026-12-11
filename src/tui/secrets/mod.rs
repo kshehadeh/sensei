@@ -1769,5 +1769,13 @@ fn help_lines() -> Vec<Line<'static>> {
     ]
 }
 
+#[cfg(feature = "screenshots")]
+mod fixtures;
+
+#[cfg(feature = "screenshots")]
+pub(crate) fn screenshot_scenes() -> Result<Vec<(&'static str, SecretsTab)>> {
+    fixtures::scenes()
+}
+
 #[cfg(test)]
 mod tests;

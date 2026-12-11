@@ -1,5 +1,7 @@
 # sensei
 
+Help and screenshots: [sensei.iwonderdesigns.com](https://sensei.iwonderdesigns.com).
+
 A Rust CLI and full-screen terminal workspace with two features:
 
 - **[Recording](#recording)** captures macOS system playback, microphone input, or

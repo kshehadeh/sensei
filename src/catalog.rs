@@ -41,7 +41,7 @@ impl Catalog {
         encryption::restore_key(file, replace)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "screenshots"))]
     pub(crate) fn open_for_tests(path: &Path) -> Result<Self> {
         encryption::open(
             path,
