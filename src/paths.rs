@@ -18,12 +18,21 @@ pub fn sensei_dir() -> Result<PathBuf> {
     Ok(home_dir()?.join(CONFIG_DIR))
 }
 
+/// The settings file, `config.toml` in [`sensei_dir`], unless `SENSEI_CONFIG`
+/// is set.
+pub fn config_path() -> Result<PathBuf> {
+    match std::env::var_os("SENSEI_CONFIG").filter(|path| !path.is_empty()) {
+        Some(path) => Ok(path.into()),
+        None => Ok(sensei_dir()?.join("config.toml")),
+    }
+}
+
 /// Folder used for discovery and new recordings. Defaults to `~/.config/sensei/recordings`.
 pub fn recordings_dir() -> Result<PathBuf> {
     let home = home_dir()?;
     let config_dir = home.join(CONFIG_DIR);
     let default = config_dir.join("recordings");
-    let config_path = config_dir.join("config.toml");
+    let config_path = config_path()?;
     let contents = match fs::read_to_string(&config_path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(default),

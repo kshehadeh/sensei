@@ -89,17 +89,18 @@ impl World {
             .env("HOME", self.path("home"))
             .env("SENSEI_SECRETS_CONFIG", self.path("secrets.json"))
             .env("SENSEI_SECRETS_OP_BIN", &self.op)
+            .env("SENSEI_CONFIG", self.path("config.toml"))
             .env("STORE_CONFIG", self.path("store.json"))
             .env("SENSEI_SECRETS_HOSTNAME", "Laptop.local")
             .env("TMPDIR", self.path("tmp"))
-            .env_remove("SENSEI_SECRETS_INTERACTIVE")
+            .env_remove("SENSEI_INTERACTIVE")
             .env_remove("OP_SERVICE_ACCOUNT_TOKEN")
             .env_remove("FAKEOP_SIGNED_OUT")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if input.is_some() {
-            command.env("SENSEI_SECRETS_INTERACTIVE", "1");
+            command.env("SENSEI_INTERACTIVE", "1");
         }
         command.envs(env.iter().copied());
         let mut child = command.spawn().unwrap();
@@ -265,7 +266,12 @@ fn imports_store_settings() {
     let accepted = world.run(&["setup"], Some("\n"), &[]);
     assert!(accepted.ok, "{}", accepted.stderr);
     assert!(accepted.stderr.contains("work: 1Password vault \"Shared\""));
-    assert_eq!(world.config(), store);
+    // The agent is a general setting, so it is not kept with the secrets ones.
+    let mut expected = store;
+    expected.as_object_mut().unwrap().remove("agent");
+    assert_eq!(world.config(), expected);
+    let settings = fs::read_to_string(world.path("config.toml")).unwrap();
+    assert_eq!(settings, "[agent]\nname = \"claude\"\n");
     assert!(world.ok(&["status"]).contains("Secrets are ready."));
 }
 

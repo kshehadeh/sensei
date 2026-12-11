@@ -38,6 +38,14 @@ pub fn rename(vault: &dyn Provider, id: &str, name: &str) -> Result<()> {
     vault.rename_item(id, name)
 }
 
+/// Rename an item only if it still has the name the user saw.
+pub fn rename_from(vault: &dyn Provider, id: &str, from: &str, name: &str) -> Result<()> {
+    let name = valid_name(name)?;
+    let title = current(vault, id)?.item.title;
+    ensure!(title == from, "it was renamed to {title:?} in the meantime");
+    vault.rename_item(id, name)
+}
+
 /// Replace an item's labels, and its description when given. Automatic tags
 /// and tags outside `store/` are kept.
 pub fn update(

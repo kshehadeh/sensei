@@ -1,13 +1,11 @@
 //! 1Password through its official command line tool, `op`. Signing in is left
 //! to `op`: the 1Password app integration, `op signin`, or a service account.
 
-use super::{
-    process::{self, Control, Input},
-    provider::{
-        Check, Created, Definition, Detail, Document, Field, Item, Kind, Note, Preset, Provider,
-        Secret, Settings, SetupUi,
-    },
+use super::provider::{
+    Check, Created, Definition, Detail, Document, Field, Item, Kind, Note, Preset, Provider,
+    Secret, Settings, SetupUi,
 };
+use crate::process::{self, Control, Input};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};

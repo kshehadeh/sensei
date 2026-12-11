@@ -1,6 +1,9 @@
 //! The boundary between Sensei and a third-party vault such as 1Password.
 
-use super::process::{Control, Input};
+use crate::{
+    console::Console,
+    process::{Control, Input},
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -168,6 +171,15 @@ pub trait SetupUi {
     /// Ask for one of `options`, returning its index.
     fn choose(&mut self, prompt: &str, options: &[String]) -> Result<usize>;
     fn info(&mut self, text: &str);
+}
+
+impl SetupUi for Console {
+    fn choose(&mut self, prompt: &str, options: &[String]) -> Result<usize> {
+        Console::choose(self, prompt, options)
+    }
+    fn info(&mut self, text: &str) {
+        Console::info(self, text);
+    }
 }
 
 /// Setup answers already given on the command line.

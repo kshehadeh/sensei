@@ -1,5 +1,6 @@
 //! The Secrets tab: browse a vault and retrieve what it holds.
 
+mod batch;
 mod edit;
 mod job;
 mod picker;
@@ -11,20 +12,25 @@ use super::{
     theme::theme,
     widgets::{self, Hint, Notice, Tone, display_path, field, heading, printable, truncate, width},
 };
-use crate::secrets::{
-    self, Cancelled, Control,
-    config::{self, Config, Connection},
-    host, labels,
-    provider::{Detail, Field, Item, Provider},
-    pull::{self, Content},
-    resolve_destination, source, type_label,
+use crate::{
+    agent,
+    secrets::{
+        self, Cancelled, Control,
+        config::{self, Config, Connection},
+        host, labels,
+        provider::{Detail, Field, Item, Provider},
+        pull::{self, Content},
+        rename::{self, Applied, Proposal, Suggestions},
+        resolve_destination, source, type_label,
+    },
 };
 use anyhow::Result;
+use batch::Review;
 use chrono::{DateTime, Local, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edit::{Change, Changed, Edit, Step};
-use job::Job;
 pub(super) use job::WORKER_NAME;
+use job::{Job, Progress};
 use ratatui::{
     prelude::*,
     widgets::{
@@ -32,6 +38,7 @@ use ratatui::{
     },
 };
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -42,6 +49,8 @@ use zeroize::Zeroizing;
 const SPLIT_MIN_WIDTH: u16 = 84;
 const LABEL_WIDTH: usize = 11;
 
+/// Asks the coding agent a question.
+type Ask = Arc<dyn Fn(&str, &Control) -> Result<String> + Send + Sync>;
 type OpenVault = Arc<dyn Fn(Control) -> Result<Box<dyn Provider>> + Send + Sync>;
 
 /// The vault the tab shows. It is opened again for each operation.
@@ -56,7 +65,13 @@ struct Vault {
 }
 
 /// Finds the vault for a connection, or nothing when none is set up.
-type Connect = fn(Option<&str>) -> Result<Option<(Vault, View)>>;
+type Connect = fn(Option<&str>) -> Result<Option<Connected>>;
+
+struct Connected {
+    vault: Vault,
+    view: View,
+    guidance: String,
+}
 
 enum State {
     /// The tab has not been opened yet, so the vault has not been contacted.
@@ -72,6 +87,20 @@ enum Modal {
     /// Confirm leaving while the vault is being changed.
     Quit,
     Edit(Edit),
+    /// Ask how to name the marked items before asking an agent.
+    Guidance {
+        /// The agent's name.
+        agent: String,
+        ask: Ask,
+        text: TextField,
+    },
+    Review(Review),
+    /// A message too long for a notice.
+    Report {
+        title: &'static str,
+        text: String,
+        scroll: u16,
+    },
     Group(usize),
     Sort {
         index: usize,
@@ -104,6 +133,8 @@ enum Done {
     Describe(Detail),
     /// A change was made, and the items were listed again if possible.
     Changed(Changed, Result<Vec<Item>>),
+    Suggested(Suggestions),
+    Renamed(Applied, Result<Vec<Item>>),
     Text {
         title: String,
         data: Zeroizing<Vec<u8>>,
@@ -115,8 +146,30 @@ enum Done {
 struct Running {
     label: &'static str,
     job: Job<Done>,
-    /// For a change to the vault, the dialog to show again if it fails.
-    change: Option<Edit>,
+    kind: Work,
+}
+
+/// What is running, which decides how it may be interrupted.
+enum Work {
+    /// Nothing depends on it finishing.
+    Read,
+    /// A question for the agent, which can fail at length.
+    Suggest,
+    /// A change to the vault, with the dialog to show again if it fails.
+    Change(Option<Box<Edit>>),
+}
+
+/// The agent to ask, and its name, or nothing when none is chosen.
+type FindAgent = fn() -> Result<Option<(String, Ask)>>;
+
+fn find_agent() -> Result<Option<(String, Ask)>> {
+    let Some(agent) = agent::load()? else {
+        return Ok(None);
+    };
+    agent.check()?;
+    let name = agent.name();
+    let ask: Ask = Arc::new(move |prompt, control| agent.ask(prompt, control));
+    Ok(Some((name, ask)))
 }
 
 pub struct SecretsTab {
@@ -124,9 +177,15 @@ pub struct SecretsTab {
     connection: Option<String>,
     connect: Connect,
     save_view: fn(View) -> Result<()>,
+    find_agent: FindAgent,
+    save_guidance: fn(&str) -> Result<()>,
     vault: Option<Vault>,
     state: State,
     items: Vec<Item>,
+    /// IDs of the items marked for a batch rename.
+    marks: HashSet<String>,
+    /// The last naming guidance given.
+    guidance: String,
     view: View,
     filter: TextField,
     /// Whether keys go to the filter field.
@@ -145,7 +204,7 @@ pub struct SecretsTab {
     clipboard: Option<arboard::Clipboard>,
 }
 
-fn connect(id: Option<&str>) -> Result<Option<(Vault, View)>> {
+fn connect(id: Option<&str>) -> Result<Option<Connected>> {
     let config = Config::load(&config::path()?)?;
     if config.connections.is_empty() {
         return Ok(None);
@@ -163,15 +222,28 @@ fn connect(id: Option<&str>) -> Result<Option<(Vault, View)>> {
         location: printable(&location),
         open: Arc::new(move |control| secrets::open(&connection, control)),
     };
-    Ok(Some((vault, View::from(&config.tui_view))))
+    Ok(Some(Connected {
+        vault,
+        view: View::from(&config.tui_view),
+        guidance: config.rename_guidance,
+    }))
+}
+
+/// Change the saved settings. They are read again first, so that changes made
+/// by commands in the meantime are kept.
+fn update_config(change: impl FnOnce(&mut Config)) -> Result<()> {
+    let path = config::path()?;
+    let mut config = Config::load(&path)?;
+    change(&mut config);
+    config.save(&path)
 }
 
 fn save_view(view: View) -> Result<()> {
-    // Read again so that changes made by commands in the meantime are kept.
-    let path = config::path()?;
-    let mut config = Config::load(&path)?;
-    config.tui_view = view.into();
-    config.save(&path)
+    update_config(|config| config.tui_view = view.into())
+}
+
+fn save_guidance(guidance: &str) -> Result<()> {
+    update_config(|config| config.rename_guidance = guidance.into())
 }
 
 impl SecretsTab {
@@ -180,9 +252,13 @@ impl SecretsTab {
             connection,
             connect,
             save_view,
+            find_agent,
+            save_guidance,
             vault: None,
             state: State::Idle,
             items: vec![],
+            marks: HashSet::new(),
+            guidance: String::new(),
             view: View::default(),
             filter: TextField::default(),
             filtering: false,
@@ -213,8 +289,13 @@ impl SecretsTab {
     /// Read the settings and the vault's items again.
     fn load(&mut self) {
         match (self.connect)(self.connection.as_deref()) {
-            Ok(Some((vault, view))) => {
+            Ok(Some(Connected {
+                vault,
+                view,
+                guidance,
+            })) => {
                 self.vault = Some(vault);
+                self.guidance = guidance;
                 if !matches!(self.state, State::Ready) {
                     self.view = view;
                     self.state = State::Idle;
@@ -236,11 +317,20 @@ impl SecretsTab {
         }
     }
 
-    /// Start an operation unless one is already running.
+    /// Start reading from the vault unless something is already running.
     fn run(
         &mut self,
         label: &'static str,
         work: impl FnOnce(&dyn Provider, &Control) -> Result<Done> + Send + 'static,
+    ) {
+        self.start(Work::Read, label, |vault, control, _| work(vault, control));
+    }
+
+    fn start(
+        &mut self,
+        kind: Work,
+        label: &'static str,
+        work: impl FnOnce(&dyn Provider, &Control, &Progress) -> Result<Done> + Send + 'static,
     ) {
         if self.is_busy() {
             return;
@@ -249,12 +339,10 @@ impl SecretsTab {
             return;
         };
         let open = vault.open.clone();
-        let job = Job::start(move |control| work(open(control.clone())?.as_ref(), control));
-        self.running = Some(Running {
-            label,
-            job,
-            change: None,
+        let job = Job::start(move |control, progress| {
+            work(open(control.clone())?.as_ref(), control, progress)
         });
+        self.running = Some(Running { label, job, kind });
     }
 
     /// Whether something is running, after saying so.
@@ -272,13 +360,148 @@ impl SecretsTab {
             self.modal = Some(Modal::Edit(dialog));
             return;
         }
-        self.run(change.label(), move |vault, control| {
-            let changed = change.apply(vault, control)?;
-            Ok(Done::Changed(changed, secrets::discover(vault, &[])))
-        });
-        if let Some(running) = &mut self.running {
-            running.change = Some(dialog);
+        let label = change.label();
+        self.start(
+            Work::Change(Some(Box::new(dialog))),
+            label,
+            move |vault, control, _| {
+                let changed = change.apply(vault, control)?;
+                Ok(Done::Changed(changed, secrets::discover(vault, &[])))
+            },
+        );
+    }
+
+    /// Mark the selected item or remove its mark, then move to the next one.
+    fn toggle_mark(&mut self) {
+        if let Some(id) = self.current().map(|item| item.id.clone()) {
+            if !self.marks.remove(&id) {
+                self.marks.insert(id);
+            }
+            self.step(1);
         }
+    }
+
+    /// Mark every item shown, or remove their marks if all have one.
+    fn toggle_all_marks(&mut self) {
+        let shown: Vec<String> = self
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Item { index, .. } => Some(self.items[*index].id.clone()),
+                Row::Group { .. } => None,
+            })
+            .collect();
+        if shown.iter().all(|id| self.marks.contains(id)) {
+            for id in &shown {
+                self.marks.remove(id);
+            }
+        } else {
+            self.marks.extend(shown);
+        }
+    }
+
+    /// Begin renaming the marked items.
+    fn rename_marked(&mut self) {
+        match (self.find_agent)() {
+            Ok(Some((agent, ask))) => {
+                self.modal = Some(Modal::Guidance {
+                    agent,
+                    ask,
+                    text: self.guidance.as_str().into(),
+                });
+            }
+            Ok(None) => self.report(
+                "No coding agent is set",
+                format!(
+                    "Renaming several items at once asks a coding agent for names. {}",
+                    agent::setup_hint()
+                ),
+            ),
+            Err(error) => self.report("The coding agent cannot be used", format!("{error:#}")),
+        }
+    }
+
+    fn report(&mut self, title: &'static str, text: String) {
+        self.filtering = false;
+        self.modal = Some(Modal::Report {
+            title,
+            text,
+            scroll: 0,
+        });
+    }
+
+    fn suggest(&mut self, ask: Ask, guidance: String) {
+        if guidance != self.guidance {
+            // Remembering it is a convenience, so a failure does not matter.
+            let _ = (self.save_guidance)(&guidance);
+            self.guidance.clone_from(&guidance);
+        }
+        let (marked, others): (Vec<Item>, Vec<Item>) = self
+            .items
+            .iter()
+            .cloned()
+            .partition(|item| self.marks.contains(&item.id));
+        self.start(
+            Work::Suggest,
+            "asking for names",
+            move |vault, control, progress| {
+                rename::suggest(
+                    vault,
+                    &marked,
+                    &others,
+                    &guidance,
+                    &|prompt| ask(prompt, control),
+                    &|step| progress.set(step),
+                )
+                .map(Done::Suggested)
+            },
+        );
+    }
+
+    fn apply_names(&mut self, proposals: Vec<Proposal>) {
+        self.start(
+            Work::Change(None),
+            "renaming items",
+            move |vault, control, progress| {
+                let applied = rename::apply(vault, &proposals, control, &|step| progress.set(step));
+                // List the items even after canceling, to show what was done.
+                let items = match applied.stopped {
+                    true => Err(Cancelled.into()),
+                    false => secrets::discover(vault, &[]),
+                };
+                Ok(Done::Renamed(applied, items))
+            },
+        );
+    }
+
+    /// Show what a batch rename did.
+    fn renamed(&mut self, applied: Applied, items: Result<Vec<Item>>) {
+        let count = applied.renamed;
+        let noun = if count == 1 { "item" } else { "items" };
+        let mut message = format!("Renamed {count} {noun}");
+        self.marks.clear();
+        match items {
+            Ok(items) => {
+                let selected = self.selection();
+                self.items = items;
+                self.arrange(selected);
+            }
+            Err(_) if applied.stopped => {
+                message.push_str(" before stopping");
+                if !self.quitting {
+                    self.load();
+                }
+            }
+            Err(error) => message.push_str(&format!(" · The list is out of date: {error:#}")),
+        }
+        if applied.failures.is_empty() {
+            return self.notify(Tone::Success, message);
+        }
+        let failures = applied.failures.join("\n\n");
+        self.report(
+            "Some items were not renamed",
+            format!("{message}. These were not:\n\n{failures}"),
+        );
     }
 
     fn changed(&mut self, changed: Changed, items: Result<Vec<Item>>) {
@@ -352,6 +575,23 @@ impl SecretsTab {
                 self.modal = Some(Modal::Edit(Edit::describe(detail)));
             }
             Ok(Done::Changed(changed, items)) => self.changed(changed, items),
+            Ok(Done::Suggested(suggestions)) => {
+                let kept = suggestions.unchanged;
+                let invalid = suggestions.invalid;
+                self.filtering = false;
+                match Review::new(suggestions) {
+                    Some(review) => self.modal = Some(Modal::Review(review)),
+                    None if invalid > 0 => self.notify(
+                        Tone::Warning,
+                        format!("No usable names were suggested ({invalid} invalid)"),
+                    ),
+                    None => self.notify(
+                        Tone::Info,
+                        format!("The agent kept all {kept} names as they are"),
+                    ),
+                }
+            }
+            Ok(Done::Renamed(applied, items)) => self.renamed(applied, items),
             Ok(Done::Text { title, data }) => {
                 let text = std::str::from_utf8(&data);
                 let lossy = text.is_err();
@@ -430,6 +670,8 @@ impl SecretsTab {
     /// Lay out the list again, keeping `selected` (an item and its group), or
     /// the same item in another group, or else choosing the first item.
     fn arrange(&mut self, selected: Option<(String, String)>) {
+        self.marks
+            .retain(|id| self.items.iter().any(|item| item.id == *id));
         self.rows = view::rows(&self.items, &self.filter, self.view);
         let find = |wanted: &dyn Fn(&str, &str) -> bool| {
             self.rows.iter().position(|row| match row {
@@ -560,6 +802,41 @@ impl SecretsTab {
         };
         match modal {
             Modal::Help | Modal::Edit(_) => {}
+            Modal::Guidance {
+                agent,
+                ask,
+                mut text,
+            } => {
+                if key.code == KeyCode::Enter {
+                    return self.suggest(ask, text.trim().into());
+                }
+                text.key(key);
+                self.modal = Some(Modal::Guidance { agent, ask, text });
+            }
+            Modal::Review(review) => match review.key(key) {
+                batch::Step::Stay(review) => self.modal = Some(Modal::Review(review)),
+                batch::Step::Close => {}
+                batch::Step::Apply(proposals) => self.apply_names(proposals),
+            },
+            Modal::Report {
+                title,
+                text,
+                mut scroll,
+            } => {
+                match key.code {
+                    KeyCode::Enter => return,
+                    _ if down => scroll = scroll.saturating_add(1),
+                    _ if up => scroll = scroll.saturating_sub(1),
+                    KeyCode::PageDown => scroll = scroll.saturating_add(8),
+                    KeyCode::PageUp => scroll = scroll.saturating_sub(8),
+                    _ => {}
+                }
+                self.modal = Some(Modal::Report {
+                    title,
+                    text,
+                    scroll,
+                });
+            }
             Modal::Quit => match key.code {
                 KeyCode::Char('y') => self.shutdown(),
                 KeyCode::Char('n') => {}
@@ -683,8 +960,12 @@ impl SecretsTab {
         let position = self.selected.selected().map_or(0, |selected| {
             self.rows.iter().take(selected + 1).filter(is_item).count()
         });
+        let mut counts = format!("{position} of {count}");
+        if !self.marks.is_empty() {
+            counts.insert_str(0, &format!("{} marked · ", self.marks.len()));
+        }
         frame.render_widget(
-            Paragraph::new(format!("{position} of {count}"))
+            Paragraph::new(counts)
                 .style(theme.muted())
                 .alignment(Alignment::Right),
             head,
@@ -729,7 +1010,9 @@ impl SecretsTab {
                     ListItem::new(lines)
                 }
                 Row::Item { index, .. } => {
-                    item_row(&self.items[*index], Some(position) == selected, columns)
+                    let item = &self.items[*index];
+                    let marked = (!self.marks.is_empty()).then(|| self.marks.contains(&item.id));
+                    item_row(item, Some(position) == selected, marked, columns)
                 }
             })
             .collect();
@@ -832,6 +1115,42 @@ impl SecretsTab {
             Some(Modal::Edit(dialog)) => {
                 let deletion = self.vault.as_ref().map_or("", |vault| vault.deletion);
                 dialog.draw(frame, area, deletion);
+            }
+            Some(Modal::Guidance { agent, text, .. }) => {
+                let count = self.marks.len();
+                let title = format!(
+                    "Suggest names for {count} item{}",
+                    if count == 1 { "" } else { "s" }
+                );
+                let inner = widgets::dialog(frame, area, &title, (76, 12), None);
+                let [intro, input] =
+                    Layout::vertical([Constraint::Min(0), Constraint::Length(4)]).areas(inner);
+                let about = format!(
+                    "{} will be sent their names, tags, descriptions, file names, field labels, hosts, and source paths, and the names of your other items. Contents are never sent.",
+                    printable(agent)
+                );
+                frame.render_widget(
+                    Paragraph::new(about)
+                        .style(theme.muted())
+                        .wrap(Wrap { trim: true }),
+                    intro,
+                );
+                let hint = "Optional, such as: kebab-case, starting with the project";
+                widgets::input(frame, input, "Naming guidance", text, hint, true);
+            }
+            Some(Modal::Review(review)) => review.draw(frame, area),
+            Some(Modal::Report {
+                title,
+                text,
+                scroll,
+            }) => {
+                let lines: Vec<Line> = text
+                    .lines()
+                    .map(|line| Line::raw(printable(line)))
+                    .collect();
+                let size = fitted(&lines, area);
+                let inner = widgets::dialog(frame, area, title, size, Some(Tone::Warning));
+                widgets::scroll_lines(frame, inner, inner, lines, scroll);
             }
             Some(Modal::Quit) => {
                 let tone = Some(Tone::Warning);
@@ -936,15 +1255,7 @@ impl SecretsTab {
                 } else if text.is_empty() {
                     lines = vec![Line::styled("This is empty.", theme.muted())];
                 }
-                // Fit the text, allowing for the border and padding around it.
-                let columns = area.width.min(96);
-                let rows = Paragraph::new(lines.clone())
-                    .wrap(Wrap { trim: false })
-                    .line_count(columns.saturating_sub(6).max(1));
-                let height = rows
-                    .saturating_add(4)
-                    .clamp(7, usize::from(area.height).max(7));
-                let size = (columns, height as u16);
+                let size = fitted(&lines, area);
                 let inner = widgets::dialog(frame, area, &title, size, None);
                 widgets::scroll_lines(frame, inner, inner, lines, scroll);
             }
@@ -972,12 +1283,17 @@ impl Feature for SecretsTab {
             self.notice = None;
         }
         if let Some(result) = self.running.as_ref().and_then(|run| run.job.result()) {
-            let change = self.running.take().and_then(|running| running.change);
+            let kind = self.running.take().map(|running| running.kind);
             if matches!(self.modal, Some(Modal::Quit)) {
                 self.modal = None;
             }
-            match (change, result) {
-                (Some(dialog), Err(error)) => self.change_failed(dialog, &error),
+            match (kind, result) {
+                (Some(Work::Change(Some(dialog))), Err(error)) => {
+                    self.change_failed(*dialog, &error);
+                }
+                (Some(Work::Suggest), Err(error)) if !error.is::<Cancelled>() => {
+                    self.report("No names were suggested", format!("{error:#}"));
+                }
                 (_, result) => self.finish(result),
             }
             self.quit |= std::mem::take(&mut self.quitting);
@@ -1001,6 +1317,8 @@ impl Feature for SecretsTab {
                     running.job.cancel();
                 } else if !self.filter.is_empty() {
                     self.set_filter(TextField::clear);
+                } else if !self.marks.is_empty() {
+                    self.marks.clear();
                 } else {
                     self.quit = true;
                 }
@@ -1014,6 +1332,13 @@ impl Feature for SecretsTab {
             KeyCode::Char('n') if matches!(self.state, State::Ready) => {
                 if !self.is_busy() {
                     self.modal = Some(Modal::Edit(Edit::add()));
+                }
+            }
+            KeyCode::Char(' ') => self.toggle_mark(),
+            KeyCode::Char('*') => self.toggle_all_marks(),
+            KeyCode::Char('e') if !self.marks.is_empty() => {
+                if !self.is_busy() {
+                    self.rename_marked();
                 }
             }
             KeyCode::Char('e' | 'u' | 'd') | KeyCode::Delete => {
@@ -1078,7 +1403,9 @@ impl Feature for SecretsTab {
             modal => modal,
         };
         match &mut self.modal {
-            Some(Modal::Destination { value, .. }) => value.paste_line(text),
+            Some(Modal::Destination { value, .. } | Modal::Guidance { text: value, .. }) => {
+                value.paste_line(text);
+            }
             None if self.filtering => {
                 self.set_filter(|filter| filter.paste_line(text));
             }
@@ -1097,7 +1424,10 @@ impl Feature for SecretsTab {
                 Some(vault) if running.job.is_waiting() => {
                     format!("◌ waiting for {}", vault.provider)
                 }
-                _ => format!("◌ {}…", running.label),
+                _ => {
+                    let step = running.job.step();
+                    format!("◌ {}…", step.as_deref().unwrap_or(running.label))
+                }
             };
             return Line::styled(text, theme.warning());
         }
@@ -1131,6 +1461,13 @@ impl Feature for SecretsTab {
         match &self.modal {
             Some(Modal::Help) => return (vec![], vec![("esc", "close")]),
             Some(Modal::Edit(dialog)) => return dialog.hints(),
+            Some(Modal::Guidance { .. }) => {
+                return (vec![("⏎", "ask"), ("^U", "clear")], vec![CANCEL]);
+            }
+            Some(Modal::Review(review)) => return review.hints(),
+            Some(Modal::Report { .. }) => {
+                return (vec![("↑↓", "scroll")], vec![("esc", "close")]);
+            }
             Some(Modal::Quit) => return (vec![("y", "stop & quit"), ("n", "keep going")], vec![]),
             Some(Modal::Group(_)) => return (vec![("↑↓", "choose"), ("⏎", "apply")], vec![CANCEL]),
             Some(Modal::Sort { .. }) => {
@@ -1163,6 +1500,14 @@ impl Feature for SecretsTab {
         if self.running.is_some() {
             hints.push(CANCEL);
         }
+        if !self.marks.is_empty() {
+            hints.extend([
+                ("e", "rename marked"),
+                ("space", "mark"),
+                ("*", "mark all"),
+                ("esc", "unmark"),
+            ]);
+        }
         if self.current().is_some() {
             hints.extend([("⏎", "pull"), ("↑↓", "browse")]);
         }
@@ -1173,8 +1518,10 @@ impl Feature for SecretsTab {
             hints.push(("n", "add"));
         }
         if self.current().is_some() {
+            if self.marks.is_empty() {
+                hints.push(("e", "rename"));
+            }
             hints.extend([
-                ("e", "rename"),
                 ("a", "details"),
                 ("d", "delete"),
                 ("o", "open"),
@@ -1240,7 +1587,7 @@ impl Feature for SecretsTab {
 
     fn quit_state(&self) -> QuitState {
         match &self.running {
-            Some(running) if running.change.is_some() => {
+            Some(running) if matches!(running.kind, Work::Change(_)) => {
                 if self.quitting {
                     QuitState::Finishing
                 } else {
@@ -1267,6 +1614,18 @@ impl Feature for SecretsTab {
     }
 }
 
+/// The size of a dialog that fits `lines`, allowing for its border and padding.
+fn fitted(lines: &[Line], area: Rect) -> (u16, u16) {
+    let columns = area.width.min(96);
+    let rows = Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(columns.saturating_sub(6).max(1));
+    let height = rows
+        .saturating_add(4)
+        .clamp(7, usize::from(area.height).max(7));
+    (columns, height as u16)
+}
+
 /// Copy a secret, asking clipboard history tools not to keep it.
 fn copy(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> Result<()> {
     // On Linux the clipboard handle must stay alive to serve paste requests.
@@ -1283,8 +1642,15 @@ fn copy(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn item_row(item: &Item, active: bool, columns: usize) -> ListItem<'static> {
+/// `marked` is left out when nothing is marked, so no space is kept for it.
+fn item_row(item: &Item, active: bool, marked: Option<bool>, columns: usize) -> ListItem<'static> {
     let theme = theme();
+    let mark = match marked {
+        Some(true) => "● ",
+        Some(false) => "  ",
+        None => "",
+    };
+    let columns = columns.saturating_sub(width(mark));
     let kind = truncate(&printable(&type_label(item)), 16);
     let name = truncate(
         &printable(&item.title),
@@ -1293,6 +1659,7 @@ fn item_row(item: &Item, active: bool, columns: usize) -> ListItem<'static> {
     let fill = columns.saturating_sub(2 + width(&name) + width(&kind));
     ListItem::new(Line::from(vec![
         widgets::selection_bar(active),
+        Span::styled(mark, theme.accent()),
         if active {
             Span::styled(name, theme.selected())
         } else {
@@ -1379,7 +1746,7 @@ fn help_lines() -> Vec<Line<'static>> {
         row("c", "Copy text while viewing it"),
         row("o", "Open the item in its own app"),
         row("n", "Add a file, folder, or text"),
-        row("e", "Rename"),
+        row("e", "Rename, or rename all marked items"),
         row("a", "Edit description and tags"),
         row("u", "Replace content"),
         row("d  Delete", "Delete"),
@@ -1389,6 +1756,8 @@ fn help_lines() -> Vec<Line<'static>> {
         row("Home End  g G", "First / last item"),
         row("PgUp PgDn", "Scroll details"),
         row("/", "Filter by text or tag:project/api"),
+        row("Space", "Mark for renaming together"),
+        row("*", "Mark everything shown, or remove the marks"),
         row("v", "Group by tag or type"),
         row("s", "Sort"),
         row("r", "Refresh"),

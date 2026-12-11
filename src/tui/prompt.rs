@@ -7,7 +7,7 @@ use super::{
     theme::theme,
     widgets::{self, Hint, heading, printable, truncate},
 };
-use crate::secrets::Cancelled;
+use crate::process::Cancelled;
 use anyhow::Result;
 use crossterm::{
     event::{

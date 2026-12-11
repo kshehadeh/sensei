@@ -158,7 +158,8 @@ recordings there by default. To use a different folder, create
 recordings_dir = "~/Audio Recordings"
 ```
 
-Paths can be absolute or relative to your home directory. Press `r` to pick up
+Set `SENSEI_CONFIG` to use a different settings file. Paths can be absolute or
+relative to your home directory. Press `r` to pick up
 the change in an open workspace. The folder is created when you first record to
 it. Existing catalog entries and files stay in place; use `i` to import an
 uncataloged WAV from another folder. The CLI `--output` flag still overrides
@@ -317,9 +318,8 @@ pbpaste | sensei secrets keep --text --name api-token
 sensei secrets pull api-token | pbcopy
 ```
 
-This is being ported from [store](https://github.com/kshehadeh/store) in stages.
-Both tools use the same items, so they can be used side by side. Renaming many
-items with a coding agent is still only in `store`.
+This is a port of [store](https://github.com/kshehadeh/store). Both tools use the
+same items, so they can be used side by side.
 
 ### Secrets tab
 
@@ -332,14 +332,15 @@ load when you first open the tab, so recording never asks for access to it.
 | c | Copy text while viewing it, exactly as stored |
 | o | Open the item in 1Password |
 | n | Add a file, folder, or text, then name it and add a description and tags |
-| e | Rename |
+| e | Rename the selected item, or [all marked items](#rename-several-items) |
+| Space / * | Mark an item / mark everything shown, or remove the marks |
 | a | Edit the description and tags |
 | u | Replace the content of an item that Sensei or `store` added |
 | d / Delete | Delete, after confirming with `y` |
 | / | Filter by words, or by tag with `tag:project/api`; Enter keeps the filter |
 | v / s | Group by tag or type / choose the sort order (both are remembered) |
 | r | Refresh |
-| Esc | Cancel what is running, clear the filter, or quit |
+| Esc | Cancel what is running, clear the filter, remove marks, or quit |
 
 To choose a file or folder, type to filter, use ← and → to move between folders,
 or paste or drop a path. Dotfiles are shown. Text is hidden as you enter it:
@@ -354,6 +355,20 @@ Movement keys match the Recording tab. The list and details show metadata only;
 contents are read when you pull an item and forgotten when you close it. Copied
 text stays on the clipboard, but macOS and Windows clipboard history tools are
 asked not to keep it.
+
+#### Rename several items
+
+To make names consistent, mark items with Space and press `e`. Your
+[coding agent](#coding-agent) suggests names, following any guidance you give,
+such as "kebab-case, starting with the project". Guidance is remembered.
+
+Review the suggestions before anything changes: Space checks or unchecks one, `a`
+checks all, and Enter renames the checked items. Names that clash are flagged with
+`!` and start unchecked. An item renamed elsewhere in the meantime is left alone.
+
+The agent is sent the marked items' names, types, tags, descriptions, file names,
+field labels, hosts, and source paths, and the names of your other items. Contents
+are never read or sent.
 
 ### Commands
 
@@ -392,10 +407,44 @@ match. Automatic tags can be used too, such as `--tag meta/type/folder`.
 
 Connections are saved in `~/.config/sensei/secrets.json`, readable only by you.
 It holds account and vault identifiers, never passwords or tokens. An import
-copies `store`'s settings once; later changes in either tool are not shared.
+copies `store`'s settings once, including its coding agent if you have not chosen one; later changes in either tool are not shared.
 
 Set `SENSEI_SECRETS_OP_BIN` if `op` is not on your PATH, and
 `SENSEI_SECRETS_CONFIG` to keep the settings in a different file.
+
+## Coding agent
+
+Sensei can ask a coding agent you already use for suggestions. For now, the
+Secrets tab uses it to rename several items at once.
+
+```sh
+sensei agent list         # which are installed, and how to install the rest
+sensei agent set          # choose from the installed agents
+sensei agent set claude   # or set one by name
+sensei agent show
+sensei agent clear
+```
+
+Sensei knows `claude`, `codex`, `gemini`, `droid`, `copilot`, `cursor`, `opencode`,
+`goose`, `qwen`, `auggie`, `kimi`, and `vibe`. Any other agent that speaks the
+[Agent Client Protocol](https://agentclientprotocol.com) can be set by its full
+command line, such as `sensei agent set my-agent --acp`. Names are looked up on
+each use, and Node.js is found even if it is only installed by a version manager.
+
+The choice is saved in `~/.config/sensei/config.toml`, leaving your other settings
+and comments as they are:
+
+```toml
+[agent]
+name = "claude"                      # or:
+# command = ["my-agent", "--acp"]
+```
+
+Sensei gives the agent no file or terminal access, starts it in an empty folder
+without Sensei's or 1Password's credentials, and rejects everything it asks
+permission for. It is still a program running as you, so use only agents you
+trust. If it fails, the message includes the end of its own output; often it only
+needs you to sign in by running it once yourself.
 
 ## Development
 
@@ -411,8 +460,9 @@ They also cover catalog persistence and v1 migration, discovery/import, metadata
 display names, delete confirmation, Trash failures and active-file protection,
 capture cancellation and failure handling with controlled capture fixtures,
 quit/save races, and TUI layouts at multiple sizes. `tests/secrets.rs` runs the
-secrets commands against `examples/fakeop.rs`, a simulated 1Password CLI, so no
-test touches a real vault. Live terminal checks can use
+secrets commands against `examples/fakeop.rs`, a simulated 1Password CLI, and
+`tests/agent.rs` uses `examples/fakeagent.rs`, so no test touches a real vault or
+asks a real agent. Live terminal checks can use
 a temporary `HOME` to avoid modifying the real catalog or scanning personal
 recordings.
 Live capture also needs manual permission and hardware checks:

@@ -28,8 +28,9 @@ pub struct Config {
     pub version: u32,
     pub default: String,
     pub connections: BTreeMap<String, Connection>,
-    /// The coding agent asked for batch rename suggestions.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The coding agent in an imported `store` configuration. Sensei keeps its
+    /// own choice with its general settings instead.
+    #[serde(skip_serializing)]
     pub agent: Option<Agent>,
     /// The last naming guidance given for a batch rename.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -50,16 +51,28 @@ pub struct TuiView {
     pub descending: bool,
 }
 
-/// An Agent Client Protocol agent: a known one by name, or its command line.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// A coding agent as `store` records it: a known one by name, or a command.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Agent {
-    #[serde(skip_serializing_if = "String::is_empty")]
     pub preset: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
     pub command: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+}
+
+impl Agent {
+    /// The same choice as Sensei records it.
+    pub fn general(self) -> Option<crate::agent::Agent> {
+        if !self.preset.is_empty() {
+            return Some(crate::agent::Agent::Named(self.preset));
+        }
+        if self.command.is_empty() {
+            return None;
+        }
+        let mut command = vec![self.command];
+        command.extend(self.args);
+        Some(crate::agent::Agent::from_command(command))
+    }
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -245,9 +258,6 @@ impl Config {
         );
         self.connections = store.connections;
         self.default = store.default;
-        if self.agent.is_none() {
-            self.agent = store.agent;
-        }
         if self.rename_guidance.is_empty() {
             self.rename_guidance = store.rename_guidance;
         }
@@ -334,7 +344,7 @@ mod tests {
     fn round_trips_every_setting_from_store() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new/secrets.json");
-        let store = load(
+        let mut store = load(
             r#"{"version":2,"default":"work",
                 "connections":{"work":{"provider":"1password","settings":{"vault_id":"v1"}}},
                 "agent":{"command":"gemini","args":["--acp"]},
@@ -346,6 +356,8 @@ mod tests {
         let mut config = Config::default();
         config.import(store.clone()).unwrap();
         config.save(&path).unwrap();
+        let agent = store.agent.take().unwrap().general().unwrap();
+        assert_eq!(agent.name(), "gemini --acp");
         assert_eq!(Config::load(&path).unwrap(), store);
         #[cfg(unix)]
         {

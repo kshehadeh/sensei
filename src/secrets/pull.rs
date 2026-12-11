@@ -2,11 +2,11 @@
 
 use super::{
     archive,
-    process::{Cancelled, Control},
     provider::{Detail, Field, Kind, Provider},
     restore::{Stage, private_temp},
     safe_file_name, tags, type_label,
 };
+use crate::process::{Cancelled, Control};
 use anyhow::{Context, Result, bail, ensure};
 use std::{fs, path::Path};
 use zeroize::Zeroizing;

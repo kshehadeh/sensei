@@ -4,18 +4,17 @@
 mod archive;
 mod commands;
 pub mod config;
-mod console;
 pub mod edit;
 pub mod keep;
 mod onepassword;
-mod process;
 pub mod provider;
 pub mod pull;
+pub mod rename;
 mod restore;
 pub mod tags;
 
+pub use crate::process::{Cancelled, Control};
 pub use commands::run;
-pub use process::{Cancelled, Control};
 pub use restore::{absolute as absolute_path, resolve as resolve_destination};
 
 use anyhow::{Context, Result, ensure};

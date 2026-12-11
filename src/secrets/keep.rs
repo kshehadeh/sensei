@@ -2,10 +2,10 @@
 
 use super::{
     archive, edit,
-    process::{Cancelled, Control, Input},
     provider::{Created, Document, Item, Kind, Note, Provider},
     restore, safe_file_name, tags,
 };
+use crate::process::{Cancelled, Control, Input};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::{self, File},

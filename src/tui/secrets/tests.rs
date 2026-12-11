@@ -158,6 +158,7 @@ impl FakeProvider {
 
 thread_local! {
     static VAULT: RefCell<Option<FakeVault>> = const { RefCell::new(None) };
+    static GUIDANCE: RefCell<String> = const { RefCell::new(String::new()) };
     static SAVED: Cell<Option<View>> = const { Cell::new(None) };
 }
 
@@ -210,8 +211,17 @@ fn tab() -> (FakeVault, SecretsTab) {
                 location: "Test vault".into(),
                 open,
             };
-            (vault, View::default())
+            Connected {
+                vault,
+                view: View::default(),
+                guidance: "short names".into(),
+            }
         }))
+    };
+    tab.find_agent = || Ok(None);
+    tab.save_guidance = |guidance| {
+        GUIDANCE.set(guidance.into());
+        Ok(())
     };
     tab.save_view = |view| {
         SAVED.set(Some(view));
@@ -473,6 +483,16 @@ fn every_layout_renders_safely() -> Result<()> {
             for modal in [
                 Modal::Help,
                 Modal::Quit,
+                Modal::Guidance {
+                    agent: "Agent ".repeat(20),
+                    ask: Arc::new(|_, _| Ok(String::new())),
+                    text: "x".into(),
+                },
+                Modal::Report {
+                    title: "Report",
+                    text: "项目 text\n".repeat(100),
+                    scroll: u16::MAX,
+                },
                 Modal::Edit(Edit::add()),
                 Modal::Edit(Edit::rename(&detail.item)),
                 Modal::Edit(Edit::describe(detail.clone())),
@@ -775,4 +795,137 @@ fn leaving_during_a_change_asks_first() {
     settle(&mut tab);
     assert!(notice(&tab).starts_with("Canceled"), "{}", notice(&tab));
     assert_eq!(calls(&vault).last().unwrap(), "list");
+}
+
+/// An agent that answers with two names, after checking what it is sent.
+fn answering(tab: &mut SecretsTab) {
+    tab.find_agent = || {
+        let ask: Ask = Arc::new(|prompt, _| {
+            assert!(prompt.contains("User guidance: kebab-case"), "{prompt}");
+            assert!(prompt.contains("[\"note\"]"), "{prompt}");
+            Ok(r#"{"renames":[{"key":"1","name":"env-file"},{"key":"2","name":"Note"}]}"#.into())
+        });
+        Ok(Some(("Helper".into(), ask)))
+    };
+}
+
+#[test]
+fn marks_survive_filters_and_clear_in_steps() {
+    let (_vault, mut tab) = loaded();
+    press(&mut tab, KeyCode::Char(' '));
+    assert_eq!(current(&tab), "l");
+    let shown = screen(&mut tab, 100, 24);
+    assert!(
+        shown.contains("1 marked · 2 of 3") && shown.contains("● env file"),
+        "{shown}"
+    );
+    press(&mut tab, KeyCode::Char('/'));
+    type_text(&mut tab, "note");
+    press(&mut tab, KeyCode::Enter);
+    press(&mut tab, KeyCode::Char('*'));
+    assert_eq!(tab.marks.len(), 2);
+    press(&mut tab, KeyCode::Char('*'));
+    assert_eq!(tab.marks.len(), 1);
+    press(&mut tab, KeyCode::Esc);
+    assert_eq!((tab.rows.len(), tab.marks.len()), (3, 1));
+    press(&mut tab, KeyCode::Esc);
+    assert!(tab.marks.is_empty() && !tab.take_quit_request());
+    // An item in several groups is marked once, and marks follow the vault.
+    tab.view.grouping = Grouping::Tag;
+    tab.arrange(None);
+    press(&mut tab, KeyCode::Char('*'));
+    assert_eq!(tab.marks.len(), 3);
+    tab.items.pop();
+    tab.arrange(None);
+    assert_eq!(tab.marks.len(), 2);
+}
+
+#[test]
+fn renames_marked_items_after_review() {
+    let (vault, mut tab) = loaded();
+    answering(&mut tab);
+    press(&mut tab, KeyCode::Char(' '));
+    press(&mut tab, KeyCode::Char(' '));
+    press(&mut tab, KeyCode::Char('e'));
+    let shown = screen(&mut tab, 100, 24);
+    for text in [
+        "Suggest names for 2 items",
+        "Helper will be sent",
+        "short names",
+    ] {
+        assert!(shown.contains(text), "missing {text}:\n{shown}");
+    }
+    control(&mut tab, 'u');
+    type_text(&mut tab, "kebab-case");
+    calls(&vault);
+    press(&mut tab, KeyCode::Enter);
+    assert_eq!(tab.quit_state(), QuitState::Ready);
+    settle(&mut tab);
+    assert_eq!(GUIDANCE.take(), "kebab-case");
+    // Contents are never read to make suggestions.
+    assert_eq!(calls(&vault), ["get", "get"]);
+    let shown = screen(&mut tab, 100, 24);
+    assert!(shown.contains("[x] env file → env-file"), "{shown}");
+    assert!(shown.contains("[ ] login    → ! Note"), "{shown}");
+    press(&mut tab, KeyCode::Char('a'));
+    // One item is renamed elsewhere while the names are reviewed.
+    vault.0.lock().unwrap().items[1].title = "changed".into();
+    press(&mut tab, KeyCode::Enter);
+    assert_eq!(tab.quit_state(), QuitState::Confirm);
+    settle(&mut tab);
+    let shown = screen(&mut tab, 100, 24);
+    assert!(shown.contains("Renamed 1 item"), "{shown}");
+    assert!(shown.contains("renamed to \"changed\" in the"), "{shown}");
+    press(&mut tab, KeyCode::Esc);
+    assert!(tab.marks.is_empty());
+    let mut titles: Vec<&str> = tab.items.iter().map(|item| item.title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["changed", "env-file", "note"]);
+}
+
+#[test]
+fn agent_problems_are_explained_in_full() {
+    let (_vault, mut tab) = loaded();
+    press(&mut tab, KeyCode::Char('*'));
+    press(&mut tab, KeyCode::Char('e'));
+    let shown = screen(&mut tab, 100, 24);
+    assert!(shown.contains("No coding agent is set"), "{shown}");
+    assert!(shown.contains("sensei agent"), "{shown}");
+    press(&mut tab, KeyCode::Esc);
+    tab.find_agent = || bail!("it is not installed");
+    press(&mut tab, KeyCode::Char('e'));
+    assert!(screen(&mut tab, 100, 24).contains("it is not installed"));
+    press(&mut tab, KeyCode::Enter);
+    tab.find_agent = || {
+        let ask: Ask = Arc::new(|_, _| bail!("failed\n\nOutput from the agent:\nlog in first"));
+        Ok(Some(("Helper".into(), ask)))
+    };
+    press(&mut tab, KeyCode::Char('e'));
+    press(&mut tab, KeyCode::Enter);
+    settle(&mut tab);
+    assert!(screen(&mut tab, 100, 24).contains("log in first"));
+    press(&mut tab, KeyCode::Esc);
+    // The marks are kept so that it can be tried again.
+    assert_eq!(tab.marks.len(), 3);
+    // A slow agent can be canceled.
+    tab.find_agent = || {
+        let ask: Ask = Arc::new(|_, control| {
+            while !control.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(Cancelled.into())
+        });
+        Ok(Some(("Helper".into(), ask)))
+    };
+    press(&mut tab, KeyCode::Char('e'));
+    press(&mut tab, KeyCode::Enter);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !tab.status().to_string().contains("asking for names…") {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    press(&mut tab, KeyCode::Esc);
+    settle(&mut tab);
+    assert_eq!(notice(&tab), "Canceled");
+    assert_eq!(tab.marks.len(), 3);
 }

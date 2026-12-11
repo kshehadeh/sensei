@@ -1,6 +1,6 @@
 //! Packs folders into ZIP files and extracts them without trusting them.
 
-use super::process::{Cancelled, Control};
+use crate::process::{Cancelled, Control};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::{self, File, OpenOptions},

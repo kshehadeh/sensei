@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod secrets;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -29,6 +30,11 @@ pub enum Command {
     Devices,
     /// Use files and text stored in a password manager such as 1Password
     Secrets(secrets::SecretsArgs),
+    /// Choose the coding agent that Sensei asks for suggestions
+    Agent {
+        #[command(subcommand)]
+        command: agent::AgentCommand,
+    },
     /// Back up or restore the catalog encryption key
     Key {
         #[command(subcommand)]

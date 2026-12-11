@@ -1,4 +1,5 @@
-//! Runs a vault's command line tool without putting secrets in its arguments.
+//! Runs other programs without putting content in their arguments, and lets a
+//! running operation be canceled.
 
 use anyhow::{Context, Result};
 use std::{

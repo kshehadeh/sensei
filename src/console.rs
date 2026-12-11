@@ -1,10 +1,10 @@
-//! Prompts for the `sensei secrets` commands. Questions go to stderr so that
-//! stdout carries only a command's results.
+//! Prompts and output for commands. Questions go to stderr so that stdout
+//! carries only a command's results.
 
-use super::provider::SetupUi;
 use crate::tui::{prompt, widgets::printable};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{self, BufRead, IsTerminal, Write};
+use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
 pub struct Console {
@@ -16,14 +16,14 @@ pub struct Console {
 }
 
 impl Console {
-    /// Use stdin and stderr. `SENSEI_SECRETS_INTERACTIVE=1` allows prompts
+    /// Use stdin and stderr. `SENSEI_INTERACTIVE=1` allows prompts
     /// when stdin is not a terminal.
     pub fn new() -> Self {
         let typed = io::stdin().is_terminal();
         Self {
             terminal: typed && io::stderr().is_terminal(),
             interactive: typed
-                || std::env::var_os("SENSEI_SECRETS_INTERACTIVE").is_some_and(|value| value == "1"),
+                || std::env::var_os("SENSEI_INTERACTIVE").is_some_and(|value| value == "1"),
             input: Box::new(io::stdin().lock()),
             output: Box::new(io::stderr()),
         }
@@ -87,16 +87,9 @@ impl Console {
             "" | "y" | "yes"
         ))
     }
-}
 
-impl Default for Console {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SetupUi for Console {
-    fn choose(&mut self, prompt: &str, options: &[String]) -> Result<usize> {
+    /// Ask for one of `options`, returning its index.
+    pub fn choose(&mut self, prompt: &str, options: &[String]) -> Result<usize> {
         ensure!(
             self.interactive,
             "{prompt}: a choice is needed, but the terminal is not interactive. Use command options instead"
@@ -123,8 +116,45 @@ impl SetupUi for Console {
         bail!("No valid choice was made")
     }
 
-    fn info(&mut self, text: &str) {
+    pub fn info(&mut self, text: &str) {
         let _ = writeln!(self.output, "{}", printable(text));
+    }
+}
+
+/// Print rows as aligned columns.
+pub fn print_table(rows: &[Vec<String>]) -> Result<()> {
+    let columns = rows.first().map_or(0, Vec::len);
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| printable(cell)).collect())
+        .collect();
+    let widths: Vec<usize> = (0..columns)
+        .map(|column| {
+            rows.iter()
+                .map(|row| row[column].width())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut text = String::new();
+    for row in &rows {
+        for (column, cell) in row.iter().enumerate() {
+            text.push_str(cell);
+            if column + 1 < columns {
+                text.push_str(&" ".repeat(widths[column] - cell.width() + 2));
+            }
+        }
+        text.push('\n');
+    }
+    print(text.as_bytes())
+}
+
+/// Write to stdout, accepting a reader such as `head` that stops early.
+pub fn print(data: &[u8]) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout.write_all(data).and_then(|()| stdout.flush()) {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error.into()),
+        _ => Ok(()),
     }
 }
 

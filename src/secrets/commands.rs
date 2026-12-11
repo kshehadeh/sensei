@@ -1,23 +1,24 @@
 //! The `sensei secrets` commands.
 
 use super::{
-    Control,
     config::{self, Config, Connection},
-    console::Console,
     definition, describe, discover, host, human_size,
     keep::{self, Keep, Source, Target},
     labels, open,
-    provider::{self, Check, Item, PROVIDERS, Preset, Provider, SetupUi},
+    provider::{self, Check, Item, PROVIDERS, Preset, Provider},
     pull::{self, Content},
     restore, source, tags, type_label,
 };
 use crate::{
+    agent,
     cli::{
         Reported,
         secrets::{
             ConnectArgs, ConnectionCommand, KeepArgs, PullArgs, SecretsArgs, SecretsCommand,
         },
     },
+    console::{Console, print, print_table},
+    process::Control,
     tui::widgets::printable,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -25,11 +26,10 @@ use chrono::{Local, SecondsFormat};
 use clap::CommandFactory;
 use serde::Serialize;
 use std::{
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal},
     path::PathBuf,
     sync::Once,
 };
-use unicode_width::UnicodeWidthStr;
 
 pub fn run(args: SecretsArgs) -> Result<()> {
     let Some(command) = args.command else {
@@ -162,10 +162,18 @@ fn setup(args: ConnectArgs, from_store: bool) -> Result<()> {
     add_connection(&mut console, args)
 }
 
-fn import(store: Config) -> Result<()> {
+fn import(mut store: Config) -> Result<()> {
+    let agent = store.agent.take();
     let config = update_config(|config| config.import(store))?;
     println!("Imported from store:");
     print_table(&connection_rows(&config))?;
+    // The coding agent is shared by all of Sensei, so an existing choice wins.
+    if let Some(agent) = agent.and_then(|agent| agent.general()) {
+        if agent::load()?.is_none() {
+            agent::save(Some(&agent))?;
+            println!("\nCoding agent: {}", agent.name());
+        }
+    }
     println!("\nRun `sensei secrets status` to check access.");
     Ok(())
 }
@@ -588,41 +596,4 @@ fn delete(connection: Option<&str>, name: Option<&str>, id: Option<String>) -> R
     session.vault.delete_item(&id)?;
     eprintln!("Deleted {:?}.", item.title);
     Ok(())
-}
-
-/// Print rows as aligned columns.
-fn print_table(rows: &[Vec<String>]) -> Result<()> {
-    let columns = rows.first().map_or(0, Vec::len);
-    let rows: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| row.iter().map(|cell| printable(cell)).collect())
-        .collect();
-    let widths: Vec<usize> = (0..columns)
-        .map(|column| {
-            rows.iter()
-                .map(|row| row[column].width())
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    let mut text = String::new();
-    for row in &rows {
-        for (column, cell) in row.iter().enumerate() {
-            text.push_str(cell);
-            if column + 1 < columns {
-                text.push_str(&" ".repeat(widths[column] - cell.width() + 2));
-            }
-        }
-        text.push('\n');
-    }
-    print(text.as_bytes())
-}
-
-/// Write to stdout, accepting a reader such as `head` that stops early.
-fn print(data: &[u8]) -> Result<()> {
-    let mut stdout = io::stdout().lock();
-    match stdout.write_all(data).and_then(|()| stdout.flush()) {
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error.into()),
-        _ => Ok(()),
-    }
 }
