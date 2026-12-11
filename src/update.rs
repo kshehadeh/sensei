@@ -412,6 +412,29 @@ fn replace_executable(replacement: NamedTempFile, executable: &Path) -> Result<(
     Ok(())
 }
 
+#[cfg(windows)]
+fn replace_executable(replacement: NamedTempFile, executable: &Path) -> Result<()> {
+    // Windows lets us rename a running executable but keeps it open until
+    // exit. Keep one previous binary here and restore it if publishing fails.
+    let previous = executable.with_extension("sensei-previous.exe");
+    match fs::remove_file(&previous) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    fs::rename(executable, &previous)?;
+    if let Err(error) = replacement.persist(executable) {
+        if let Err(restore_error) = fs::rename(&previous, executable) {
+            bail!(
+                "{error}; could not restore the previous executable from {}: {restore_error}",
+                previous.display()
+            );
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,27 +522,4 @@ esac
             Installation::Cargo(root.path().to_path_buf())
         );
     }
-}
-
-#[cfg(windows)]
-fn replace_executable(replacement: NamedTempFile, executable: &Path) -> Result<()> {
-    // Windows lets us rename a running executable but keeps it open until
-    // exit. Keep one previous binary here and restore it if publishing fails.
-    let previous = executable.with_extension("sensei-previous.exe");
-    match fs::remove_file(&previous) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    fs::rename(executable, &previous)?;
-    if let Err(error) = replacement.persist(executable) {
-        if let Err(restore_error) = fs::rename(&previous, executable) {
-            bail!(
-                "{error}; could not restore the previous executable from {}: {restore_error}",
-                previous.display()
-            );
-        }
-        return Err(error.into());
-    }
-    Ok(())
 }
