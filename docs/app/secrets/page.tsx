@@ -4,7 +4,7 @@ import { Keys, Prompt, REPO, Shell, Shot, Term } from "../components";
 export const metadata: Metadata = { title: "Secrets" };
 
 const commands: [string, string][] = [
-  ["sensei secrets setup", "Choose a vault. Offers to import existing store settings."],
+  ["sensei secrets setup", "Choose a vault."],
   ["sensei secrets status", "Check settings, sign-in, and vault access."],
   ["sensei secrets list [--tag T]", "List items. Never reads their contents."],
   ["sensei secrets keep PATH --name N", "Store a file, or a folder as a ZIP."],
@@ -21,7 +21,7 @@ const keys: [string, string][] = [
   ["e", "Rename the selected item, or all marked items"],
   ["Space", "Mark an item. * marks everything shown"],
   ["a", "Edit the description and tags"],
-  ["u", "Replace the content of an item Sensei or store added"],
+  ["u", "Replace the content of a managed item"],
   ["d", "Delete, after confirming with y"],
   ["/", "Filter by words, or by tag with tag:project/api"],
   ["o", "Open the item in 1Password"],
@@ -36,9 +36,8 @@ export default function SecretsPage() {
       <h2>secret storage</h2>
       <p>
         <code>sensei secrets</code> keeps files, folders, and text in 1Password so other computers with the
-        same vault can use them. It is a port of <a href="https://github.com/kshehadeh/store">store</a>.
-        Both tools use the same items, so they can be used side by side. Run <code>sensei secrets</code>,
-        or press Tab in the workspace. The vault is contacted only when you open this tab.
+        same vault can use them. Run <code>sensei secrets</code>, or press Tab in the workspace. The vault
+        is contacted only when you open this tab.
       </p>
 
       <h3>Set up each computer</h3>
@@ -50,10 +49,6 @@ export default function SecretsPage() {
         <li>
           Run <code>sensei secrets setup</code> and choose the account and vault.{" "}
           <strong>Pick the same vault on every computer.</strong>
-        </li>
-        <li>
-          <code>sensei secrets setup --from-store</code> copies connections and preferences from store
-          without asking.
         </li>
       </ul>
       <Term
@@ -72,8 +67,8 @@ export default function SecretsPage() {
 
       <h3>The vault browser</h3>
       <p>
-        The list shows metadata only. Contents are read when you pull an item and forgotten when you close
-        it. Any item tagged under <code>store/</code> appears, whoever created it.
+        The list shows metadata for items tagged for the vault browser. Contents are read when you pull
+        an item and forgotten when you close it.
       </p>
       <Shot
         src="/secrets/list.png"
@@ -190,14 +185,12 @@ export default function SecretsPage() {
         </tbody>
       </table>
       <p>
-        Add <code>-c ID</code> to use a connection other than the default.{" "}
-        <code>--tag project/api</code> means <code>store/project/api</code>. Text and fields go to stdout
+        Add <code>-c ID</code> to use a connection other than the default. Text and fields go to stdout
         exactly as stored. Set <code>SENSEI_SECRETS_OP_BIN</code> if <code>op</code> is not on your PATH.
       </p>
       <ul>
         <li>
-          <code>keep</code> replaces only items that Sensei or store created, and stops if the name belongs
-          to anything else.
+          <code>keep</code> replaces only managed items and stops if the name belongs to an unmanaged item.
         </li>
         <li>
           Descriptions are passed to <code>op</code> as command arguments, which other programs on your

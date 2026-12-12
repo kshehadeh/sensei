@@ -372,9 +372,6 @@ pbpaste | sensei secrets keep --text --name api-token
 sensei secrets pull api-token | pbcopy
 ```
 
-This is a port of [store](https://github.com/kshehadeh/store). Both tools use the
-same items, so they can be used side by side.
-
 ### Secrets tab
 
 Run `sensei secrets` (or press Tab in the workspace) to browse the vault. Items
@@ -389,7 +386,7 @@ load when you first open the tab, so recording never asks for access to it.
 | e | Rename the selected item, or [all marked items](#rename-several-items) |
 | Space / * | Mark an item / mark everything shown, or remove the marks |
 | a | Edit the description and tags |
-| u | Replace the content of an item that Sensei or `store` added |
+| u | Replace the content of a managed item |
 | d / Delete | Delete, after confirming with `y` |
 | / | Filter by words, or by tag with `tag:project/api`; Enter keeps the filter |
 | v / s | Group by tag or type / choose the sort order (both are remembered) |
@@ -428,8 +425,7 @@ are never read or sent.
 
 | Command | What it does |
 | --- | --- |
-| `setup [--vault V] [--account A] [--as ID]` | Choose a vault. Offers to import existing `store` settings. |
-| `setup --from-store` | Import connections and preferences from `store` without asking. |
+| `setup [--vault V] [--account A] [--as ID]` | Choose a vault. |
 | `status` | Check settings, sign-in, and vault access. Exits nonzero if something is wrong. |
 | `list [--tag T]... [--json]` | List stored items. Never reads their contents. |
 | `keep PATH --name N [--tag T]... [--description D]` | Store a file, or a folder as a ZIP, replacing what was stored under that name. |
@@ -444,8 +440,8 @@ behind others. Sensei waits for your answer and says so after a moment.
 
 Add `-c ID` to any command to use a connection other than the default.
 
-- **Storing:** `keep` replaces only items that it or `store` created, and stops if
-  the name belongs to anything else. Symlinks, special files, and folders over
+- **Storing:** `keep` replaces only managed items and stops if the name belongs
+  to an unmanaged item. Symlinks, special files, and folders over
   4 GiB or 100,000 entries are refused. Descriptions are passed to `op` as
   command arguments, which other programs on your computer can see, so keep
   secrets out of them. Contents are never passed that way.
@@ -454,17 +450,15 @@ Add `-c ID` to any command to use a connection other than the default.
   Nothing local is ever overwritten, restored files are private to you, and
   Ctrl+C removes anything partly downloaded.
 
-Any item in the vault with a tag under `store/` is listed, whoever created it.
-`--tag project/api` means `store/project/api` and matches whole segments, so
-`project` matches `project/api` but not `projectile`. Repeated tags must all
-match. Automatic tags can be used too, such as `--tag meta/type/folder`.
+Sensei lists items tagged for its vault browser. Tag filters match whole
+segments, so `--tag project` matches `project/api` but not `projectile`.
+Repeated tags must all match. Automatic tags can be used too, such as
+`--tag meta/type/folder`.
 
 Connections are saved in the encrypted catalog. It holds account and vault
 identifiers, never passwords or tokens. An existing `~/.config/sensei/secrets.json`
 is imported the first time Sensei opens secrets, then renamed to
-`secrets.json.imported` and left unread. An import from `store` copies that
-tool's settings once, including its coding agent if you have not chosen one;
-later changes in either tool are not shared.
+`secrets.json.imported` and left unread.
 
 Set `SENSEI_SECRETS_OP_BIN` if `op` is not on your PATH.
 
@@ -626,13 +620,12 @@ Release tags (`vMAJOR.MINOR.PATCH`, on commits reachable from `main`) publish:
 | Windows | x86-64 | `.zip` |
 
 Linux and Windows binaries support secrets, notes, and the recording library, but **cannot record audio**.
-macOS binaries are Developer ID signed and notarized using the same
-GoReleaser/Quill approach as store, with a microphone entitlement. Releases
+macOS binaries are Developer ID signed and notarized using GoReleaser and Quill,
+with a microphone entitlement. Releases
 include `checksums.txt` and update the `sensei` cask in `kshehadeh/homebrew-tap`.
 
 Before releasing, add these repository secrets in
-[sensei's Actions settings](https://github.com/kshehadeh/sensei/settings/secrets/actions),
-using the same credential sources as store:
+[sensei's Actions settings](https://github.com/kshehadeh/sensei/settings/secrets/actions):
 
 - `MACOS_SIGN_P12`: base64-encoded Developer ID Application `.p12` certificate.
 - `MACOS_SIGN_PASSWORD`: password for that certificate.
@@ -642,8 +635,7 @@ using the same credential sources as store:
 - `HOMEBREW_TAP_DEPLOY_KEY`: SSH private key with write access to the tap.
 
 The release workflow fails if any secret is missing, rather than publishing
-unsigned macOS binaries. Secrets from store are not automatically shared with
-sensei. Do not commit signing keys.
+unsigned macOS binaries. Do not commit signing keys.
 
 For local release validation on macOS, use Rustup (not just Homebrew Rust),
 full Xcode with a macOS 15+ SDK and Swift libraries for both architectures, and:

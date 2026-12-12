@@ -25,8 +25,7 @@ export default function Home() {
           <code>sensei</code> is a terminal workspace with three capabilities.{" "}
           <a href="/recording">Recording</a> captures macOS system playback, the microphone, or both into one
           WAV, and can transcribe it on your Mac. <a href="/secrets">Secrets</a> keeps files, folders, and
-          text in 1Password so another computer with the same vault can use them. It is a port of{" "}
-          <a href="https://github.com/kshehadeh/store">store</a>, and the two tools share items.{" "}
+          text in 1Password so another computer with the same vault can use them.{" "}
           <a href="/notes">Notes</a> keeps markdown notes in Notion and shows only the ones in its Sensei
           database.
         </p>
@@ -57,7 +56,7 @@ export default function Home() {
         <Shot
           src="/secrets/list.png"
           alt="The Secrets tab listing five vault items, with details for api-env"
-          caption="Items tagged under store/. Contents stay in the vault until you pull."
+          caption="Browse tagged vault items. Contents stay in the vault until you pull."
         />
         <h3>
           <a href="/notes">notes</a>
