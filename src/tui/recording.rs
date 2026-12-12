@@ -1784,10 +1784,10 @@ fn help_lines() -> Vec<Line<'static>> {
 
 fn expand_home(value: &str) -> PathBuf {
     let value = value.trim();
-    if let Some(rest) = value.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
+    if let Some(rest) = value.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
     }
     PathBuf::from(value)
 }

@@ -117,10 +117,10 @@ pub fn run(
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if started.elapsed() >= SLOW {
-            if let Some(notify) = on_slow.take() {
-                notify();
-            }
+        if started.elapsed() >= SLOW
+            && let Some(notify) = on_slow.take()
+        {
+            notify();
         }
         thread::sleep(POLL);
     };

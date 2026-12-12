@@ -537,11 +537,12 @@ impl NotesTab {
         }
         let title = draft.title.trim().to_string();
         let body = draft.body.to_string();
-        if let Some(existing) = &draft.existing {
-            if existing.original_title == title && existing.original_body == body {
-                self.notify(Tone::Info, "No changes");
-                return;
-            }
+        if let Some(existing) = &draft.existing
+            && existing.original_title == title
+            && existing.original_body == body
+        {
+            self.notify(Tone::Info, "No changes");
+            return;
         }
         let editing = draft.existing.clone();
         let restore = draft.clone();
@@ -772,10 +773,10 @@ impl Feature for NotesTab {
             KeyCode::Char('e') => self.read_current(true),
             KeyCode::Char('o') => self.open_current(),
             KeyCode::Char('d') | KeyCode::Delete => {
-                if let Some(note) = self.current().cloned() {
-                    if !self.is_busy() {
-                        self.modal = Some(Modal::Delete(note));
-                    }
+                if let Some(note) = self.current().cloned()
+                    && !self.is_busy()
+                {
+                    self.modal = Some(Modal::Delete(note));
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => self.step(1),
@@ -793,10 +794,10 @@ impl Feature for NotesTab {
         match &mut self.modal {
             Some(Modal::Root(picker)) => picker.click(position),
             None => {
-                if let Some(index) = self.list_hit.item_at(position) {
-                    if self.selected.selected() != Some(index) {
-                        self.select_row(index);
-                    }
+                if let Some(index) = self.list_hit.item_at(position)
+                    && self.selected.selected() != Some(index)
+                {
+                    self.select_row(index);
                 }
             }
             _ => {}
@@ -1049,17 +1050,17 @@ impl NotesTab {
 
     fn draw_body(&mut self, frame: &mut Frame, area: Rect) {
         let mut body = area;
-        if let (Some(running), Some(book)) = (&self.running, &self.book) {
-            if running.job.is_waiting() {
-                let [banner, _, rest] = Layout::vertical([
-                    Constraint::Length(4),
-                    Constraint::Length(1),
-                    Constraint::Min(0),
-                ])
-                .areas(area);
-                draw_waiting(frame, banner, book.provider);
-                body = rest;
-            }
+        if let (Some(running), Some(book)) = (&self.running, &self.book)
+            && running.job.is_waiting()
+        {
+            let [banner, _, rest] = Layout::vertical([
+                Constraint::Length(4),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .areas(area);
+            draw_waiting(frame, banner, book.provider);
+            body = rest;
         }
         match &self.state {
             State::Ready if !self.notes.is_empty() => {}

@@ -33,6 +33,8 @@ pub enum Command {
     Secrets(secrets::SecretsArgs),
     /// Keep markdown notes in Notion
     Notes(notes::NotesArgs),
+    /// Serve the local memory store to an MCP client over stdio
+    Mcp,
     /// Choose the coding agent that Sensei asks for suggestions
     Agent {
         #[command(subcommand)]

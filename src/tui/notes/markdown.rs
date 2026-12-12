@@ -29,14 +29,15 @@ pub(super) fn display_source(source: &str) -> Cow<'_, str> {
                     }
                     continue;
                 }
-                if let Some((start, closing, marker)) = opening.take() {
-                    if tag.as_ref() == closing && can_replace(source, &start, &range) {
-                        output.push_str(&source[written..start.start]);
-                        output.push_str(marker);
-                        output.push_str(&source[start.end..range.start]);
-                        output.push_str(marker);
-                        written = range.end;
-                    }
+                if let Some((start, closing, marker)) = opening.take()
+                    && tag.as_ref() == closing
+                    && can_replace(source, &start, &range)
+                {
+                    output.push_str(&source[written..start.start]);
+                    output.push_str(marker);
+                    output.push_str(&source[start.end..range.start]);
+                    output.push_str(marker);
+                    written = range.end;
                 }
                 opening = match tag.as_ref() {
                     "<b>" => Some((range, "</b>", "**")),

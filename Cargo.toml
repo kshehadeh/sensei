@@ -2,27 +2,32 @@
 name = "sensei"
 version = "0.5.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.88"
 description = "Record audio on macOS, use files and text stored in 1Password, and keep markdown notes in Notion"
 
 [dependencies]
 anyhow = "1"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+candle-core = { version = "0.11", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 dirs = "6"
+fastembed = { version = "7.8.2", default-features = false, features = ["bert-text", "fancy-regex"] }
 fs4 = "1"
 gethostname = "1"
 hound = "3.5"
 pulldown-cmark = { version = "0.13", default-features = false }
 ring = "0.17"
+rmcp = { version = "3.13", default-features = false, features = ["macros", "server", "transport-io"] }
 samplerate = "0.2"
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 crossterm = "0.28"
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+schemars = "1"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -70,3 +75,8 @@ objc2-av-foundation = { version = "0.3", default-features = false, features = ["
 [profile.release]
 lto = "thin"
 strip = "debuginfo"
+
+# On generic AArch64, gemm's FP16 assembly helpers must be inlined into the
+# feature-gated kernels. Release builds already optimize them.
+[profile.dev.package.gemm-f16]
+opt-level = 2

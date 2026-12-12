@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 
 mod connections;
 mod encryption;
+mod memories;
 
 pub use connections::{StoredConnection, StoredConnections};
+pub(crate) use memories::{MemoryHit, MemoryVersion};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 pub struct Catalog(Connection);
 
@@ -176,6 +178,22 @@ impl Catalog {
             for id in statement.query_map([], |row| row.get(0))? {
                 Self::write_transcript_note(&transaction, id?)?;
             }
+        }
+        if version <= 5 {
+            transaction.execute_batch(
+                "CREATE TABLE memory_entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    text TEXT NOT NULL,
+                    scope TEXT,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    embedding_model TEXT NOT NULL,
+                    embedding BLOB NOT NULL
+                 );
+                 CREATE INDEX memory_entries_model_scope ON memory_entries(embedding_model, scope);
+                 PRAGMA user_version = 6;",
+            )?;
         }
         transaction.commit()?;
         Ok(Self(connection))
@@ -598,6 +616,33 @@ mod tests {
     }
 
     #[test]
+    fn v5_migration_adds_memory_storage_and_keeps_existing_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sensei.db");
+        let catalog = Catalog::open_for_tests(&db).unwrap();
+        catalog
+            .0
+            .execute_batch(
+                "DROP TABLE memory_entries;
+                 INSERT INTO notes_entries (body) VALUES ('An existing note');
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        drop(catalog);
+
+        let catalog = Catalog::open_for_tests(&db).unwrap();
+        let note: String = catalog
+            .0
+            .query_row("SELECT body FROM notes_entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(note, "An existing note");
+        let version = catalog
+            .add_memory("A new memory", None, "test", &[1.0])
+            .unwrap();
+        assert_eq!(version.revision, 1);
+    }
+
+    #[test]
     fn v4_migration_backfills_transcript_notes_and_resaving_updates_the_same_note() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sensei.db");
@@ -608,7 +653,8 @@ mod tests {
         legacy
             .0
             .execute_batch(
-                "DROP TRIGGER record_delete_transcript_note;
+                "DROP TABLE memory_entries;
+                 DROP TRIGGER record_delete_transcript_note;
                  DROP INDEX record_transcript_note;
                  ALTER TABLE record_recordings DROP COLUMN transcript_note_id;
                  DROP TABLE notes_entries;

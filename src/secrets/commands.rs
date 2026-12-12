@@ -167,11 +167,11 @@ fn import(mut store: Config) -> Result<()> {
     println!("Imported from store:");
     print_table(&connection_rows(&config))?;
     // The coding agent is shared by all of Sensei, so an existing choice wins.
-    if let Some(agent) = agent.and_then(|agent| agent.general()) {
-        if agent::load()?.is_none() {
-            agent::save(Some(&agent))?;
-            println!("\nCoding agent: {}", agent.name());
-        }
+    if let Some(agent) = agent.and_then(|agent| agent.general())
+        && agent::load()?.is_none()
+    {
+        agent::save(Some(&agent))?;
+        println!("\nCoding agent: {}", agent.name());
     }
     println!("\nRun `sensei secrets status` to check access.");
     Ok(())

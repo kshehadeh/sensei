@@ -1421,13 +1421,12 @@ impl Feature for SecretsTab {
                 }
             }
             None => {
-                if let Some(index) = hit {
-                    if matches!(self.rows.get(index), Some(Row::Item { .. }))
-                        && self.selected.selected() != Some(index)
-                    {
-                        self.selected.select(Some(index));
-                        self.scroll = 0;
-                    }
+                if let Some(index) = hit
+                    && matches!(self.rows.get(index), Some(Row::Item { .. }))
+                    && self.selected.selected() != Some(index)
+                {
+                    self.selected.select(Some(index));
+                    self.scroll = 0;
                 }
             }
             _ => {}
@@ -1579,17 +1578,17 @@ impl Feature for SecretsTab {
             return;
         }
         let mut body = area;
-        if let (Some(running), Some(vault)) = (&self.running, &self.vault) {
-            if running.job.is_waiting() {
-                let [banner, _, rest] = Layout::vertical([
-                    Constraint::Length(4),
-                    Constraint::Length(1),
-                    Constraint::Min(0),
-                ])
-                .areas(area);
-                draw_waiting(frame, banner, vault.provider);
-                body = rest;
-            }
+        if let (Some(running), Some(vault)) = (&self.running, &self.vault)
+            && running.job.is_waiting()
+        {
+            let [banner, _, rest] = Layout::vertical([
+                Constraint::Length(4),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .areas(area);
+            draw_waiting(frame, banner, vault.provider);
+            body = rest;
         }
         if self.items.is_empty() {
             self.draw_message(frame, body);

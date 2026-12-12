@@ -112,7 +112,7 @@ impl Mixer {
         self.pending
             .resize(self.pending.len().max(needed), [0.0; 2]);
         let skip = (self.cursor as i64 - first).max(0) as usize;
-        for (index, frame) in samples.chunks_exact(2).enumerate().skip(skip) {
+        for (index, frame) in samples.as_chunks::<2>().0.iter().enumerate().skip(skip) {
             let offset = (first + index as i64 - self.cursor as i64) as usize;
             self.pending[offset][0] += frame[0] * self.gain;
             self.pending[offset][1] += frame[1] * self.gain;

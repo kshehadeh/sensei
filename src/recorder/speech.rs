@@ -42,7 +42,7 @@ impl TrackSpeech {
         self.next_timestamp = Some(timestamp + (samples.len() / 2) as f64 / f64::from(RATE));
 
         let mut latest = None;
-        for (index, pair) in samples.chunks_exact(2).enumerate() {
+        for (index, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
             self.frame[self.filled] = pcm16((pair[0] + pair[1]) * 0.5);
             self.filled += 1;
             if self.filled == FRAME_SAMPLES {

@@ -153,10 +153,10 @@ fn read_lines(stdout: impl Read + Send + 'static) -> Receiver<Value> {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            if let Ok(message) = serde_json::from_slice(&line) {
-                if sender.send(message).is_err() {
-                    break;
-                }
+            if let Ok(message) = serde_json::from_slice(&line)
+                && sender.send(message).is_err()
+            {
+                break;
             }
         }
     });

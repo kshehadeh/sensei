@@ -2,7 +2,7 @@
 
 Help and screenshots: [sensei.iwonderdesigns.com](https://sensei.iwonderdesigns.com).
 
-A Rust CLI and full-screen terminal workspace with three features:
+A Rust CLI and full-screen terminal workspace:
 
 - **[Recording](#recording)** captures macOS system playback, microphone input, or
   both into one WAV file, and transcribes it on your Mac. No account, cloud
@@ -11,6 +11,8 @@ A Rust CLI and full-screen terminal workspace with three features:
   computers can use them.
 - **[Notes](#notes)** keeps markdown notes in Notion and only shows notes in the
   database it manages.
+- **[Agent memory](#agent-memory)** gives MCP clients a local, encrypted store
+  for preferences and project decisions, with semantic search.
 
 Recording works on macOS only. Secrets and notes work on macOS and Linux, and are
 built but less tested on Windows.
@@ -35,7 +37,7 @@ To use notes:
 
 To build:
 
-- Rust 1.87 or newer, Xcode Command Line Tools, and CMake.
+- Rust 1.88 or newer, Xcode Command Line Tools, and CMake.
 
 ```sh
 brew install rust cmake
@@ -81,6 +83,41 @@ to compare versions without installing anything.
 
 Development builds with a Git commit or snapshot version show the latest
 release without replacing the local build.
+
+## Agent memory
+
+Configure your MCP client to launch Sensei as a local stdio server. For clients
+that use an `mcpServers` configuration, add:
+
+```json
+{
+  "mcpServers": {
+    "sensei-memory": {
+      "command": "sensei",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Use the absolute path to the binary if the client doesn't inherit your `PATH`.
+The server uses the same encrypted `sensei.db` and catalog key as the rest of
+Sensei. The first add, update, or search downloads the small English
+`BAAI/bge-small-en-v1.5` embedding model from Hugging Face. The model is cached
+under `~/.config/sensei/models` by default; `FASTEMBED_CACHE_DIR` or `HF_HOME`
+can override that location. Memory text and queries stay local during embedding.
+
+| Tool | Arguments |
+| --- | --- |
+| `memory_add` | `text` and an optional project `scope`. Returns `id` and `revision`. |
+| `memory_search` | `query`, optional `scope`, and optional `limit` (1–20, default 5). Searches the named project plus global memories. Without a scope, searches global memories only. |
+| `memory_update` | `id`, last observed `revision`, and replacement `text`. Keeps the same scope and returns the new revision. |
+| `memory_delete` | `id` and last observed `revision`. |
+
+Ask your agent to save a specific preference or decision, then ask it to find
+that memory later using different wording. Keep memories short (up to 1,000
+UTF-8 bytes). Project scope is a search filter within the local catalog. If an
+edit or deletion reports a stale revision, search again before retrying.
 
 ## Recording
 

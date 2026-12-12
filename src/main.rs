@@ -24,6 +24,7 @@ fn main() -> std::process::ExitCode {
         Some(Command::Record(args)) => sensei::recorder::record(args),
         Some(Command::Secrets(args)) => sensei::secrets::run(args),
         Some(Command::Notes(args)) => sensei::notes::run(args),
+        Some(Command::Mcp) => run_mcp(),
         Some(Command::Agent { command }) => sensei::agent::run(command),
         Some(Command::Key { command }) => match command {
             KeyCommand::Export { file } => Catalog::export_key(&file)
@@ -47,4 +48,14 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+fn run_mcp() -> anyhow::Result<()> {
+    if std::env::var_os("FASTEMBED_CACHE_DIR").is_none() && std::env::var_os("HF_HOME").is_none() {
+        let cache = sensei::paths::sensei_dir()?.join("models");
+        // FastEmbed's Candle backend configures its cache through the environment.
+        // SAFETY: This runs on the main thread before starting the Tokio runtime or any workers.
+        unsafe { std::env::set_var("FASTEMBED_CACHE_DIR", cache) };
+    }
+    sensei::mcp::run()
 }

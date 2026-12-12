@@ -118,10 +118,10 @@ impl FilePicker {
             KeyCode::Left => self.open_parent(),
             KeyCode::Backspace if self.filter.is_empty() => self.open_parent(),
             KeyCode::Right => {
-                if let Some(entry) = self.current().filter(|entry| entry.folder).cloned() {
-                    if entry.path != self.folder {
-                        self.open(&entry.path, None);
-                    }
+                if let Some(entry) = self.current().filter(|entry| entry.folder).cloned()
+                    && entry.path != self.folder
+                {
+                    self.open(&entry.path, None);
                 }
             }
             KeyCode::Enter => {

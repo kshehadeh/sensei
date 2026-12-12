@@ -114,10 +114,10 @@ impl Console {
         }
         for _ in 0..3 {
             write!(self.output, "Enter a number [1-{}]: ", options.len())?;
-            if let Ok(number) = self.read_line()?.parse::<usize>() {
-                if (1..=options.len()).contains(&number) {
-                    return Ok(number - 1);
-                }
+            if let Ok(number) = self.read_line()?.parse::<usize>()
+                && (1..=options.len()).contains(&number)
+            {
+                return Ok(number - 1);
             }
             writeln!(self.output, "Not one of the choices.")?;
         }
