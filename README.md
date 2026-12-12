@@ -119,6 +119,44 @@ that memory later using different wording. Keep memories short (up to 1,000
 UTF-8 bytes). Project scope is a search filter within the local catalog. If an
 edit or deletion reports a stale revision, search again before retrying.
 
+### Proactive recall
+
+Connect each agent to Sensei MCP first. Run `sensei memory setup` in a
+terminal to choose among supported agents found on `PATH`. Use ↑ and ↓ to
+browse, Space to toggle, Enter to confirm or Esc to cancel. Typing filters
+the list and keeps previous selections. Only checked files are updated.
+
+```sh
+sensei memory setup --dry-run
+sensei memory setup
+sensei memory setup --agent codex --agent claude
+```
+
+For scripts, use `--agent` with one or more names (also accepts a comma-separated
+list), or `--file PATH` for a custom Markdown file. Both skip detection.
+
+| Agent | Default instructions file |
+| --- | --- |
+| `claude` | `~/.claude/CLAUDE.md` |
+| `codex` | `~/.codex/AGENTS.md` |
+| `gemini` | `~/.gemini/GEMINI.md` |
+| `droid` | `~/.factory/AGENTS.md` |
+| `copilot` | `~/.copilot/copilot-instructions.md` |
+| `opencode` | `~/.config/opencode/AGENTS.md` |
+
+Run setup again to refresh the section. Remove the section
+including both HTML markers to uninstall the file guidance.
+
+Start a fresh agent session to load the instructions. The MCP server also
+encourages agents to search before asking for known details and when prior
+work or preferences matter. The agent decides when to search.
+
+By default the installed instructions require explicit requests for changes.
+Use `sensei memory setup --auto-save` to authorize the agent to save durable,
+explicitly stated preferences and decisions. Run setup without that flag to
+restore the default. These are agent instructions. The MCP server does not
+enforce the save policy or register itself with the client.
+
 ## Recording
 
 ### Terminal workspace

@@ -29,7 +29,11 @@ use zeroize::Zeroizing;
 
 /// Choose one of `options`, returning its index.
 pub fn choose(title: &str, options: &[String]) -> Result<usize> {
-    run(&mut Picker::new(title, options))
+    Ok(run(&mut Picker::new(title, options))?[0])
+}
+
+pub(crate) fn choose_many(title: &str, options: &[String]) -> Result<Vec<usize>> {
+    run(&mut Picker::multiple(title, options))
 }
 
 /// Ask for a line of text. An empty answer means `default`.
@@ -198,6 +202,9 @@ trait Prompt {
     fn paste(&mut self, text: &str);
     fn draw(&mut self, frame: &mut Frame, area: Rect);
     fn hints(&self) -> Vec<Hint>;
+    fn section(&self) -> &str {
+        "Secrets"
+    }
     fn captures_mouse(&self) -> bool {
         false
     }
@@ -307,7 +314,7 @@ fn draw<P: Prompt>(frame: &mut Frame, prompt: &mut P) {
         Paragraph::new(Line::from(vec![
             Span::styled(" sensei ", theme.brand()),
             Span::raw("   "),
-            Span::styled("Secrets", theme.title()),
+            Span::styled(prompt.section(), theme.title()),
         ]))
         .block(
             Block::new()
@@ -354,6 +361,7 @@ fn question(frame: &mut Frame, area: Rect, title: &str) -> Rect {
 struct Picker<'a> {
     title: &'a str,
     options: &'a [String],
+    checked: Option<Vec<bool>>,
     filter: TextField,
     /// Indexes of the options that match the filter.
     shown: Vec<usize>,
@@ -366,6 +374,7 @@ impl<'a> Picker<'a> {
         let mut picker = Self {
             title,
             options,
+            checked: None,
             filter: TextField::default(),
             shown: vec![],
             selected: ListState::default(),
@@ -373,6 +382,20 @@ impl<'a> Picker<'a> {
         };
         picker.refresh();
         picker
+    }
+
+    fn multiple(title: &'a str, options: &'a [String]) -> Self {
+        Self {
+            checked: Some(vec![false; options.len()]),
+            ..Self::new(title, options)
+        }
+    }
+
+    fn toggle(&mut self) {
+        if let (Some(checked), Some(row)) = (&mut self.checked, self.selected.selected()) {
+            let index = self.shown[row];
+            checked[index] = !checked[index];
+        }
     }
 
     /// Show options containing every word of the filter.
@@ -398,7 +421,15 @@ impl<'a> Picker<'a> {
 }
 
 impl Prompt for Picker<'_> {
-    type Answer = usize;
+    type Answer = Vec<usize>;
+
+    fn section(&self) -> &str {
+        if self.checked.is_some() {
+            "Memory"
+        } else {
+            "Secrets"
+        }
+    }
 
     fn captures_mouse(&self) -> bool {
         true
@@ -407,12 +438,27 @@ impl Prompt for Picker<'_> {
     fn click(&mut self, position: Position) {
         if let Some(index) = self.list_hit.item_at(position) {
             self.selected.select(Some(index));
+            self.toggle();
         }
     }
 
-    fn key(&mut self, key: KeyEvent) -> Option<usize> {
+    fn key(&mut self, key: KeyEvent) -> Option<Self::Answer> {
         match key.code {
-            KeyCode::Enter => return self.selected.selected().map(|index| self.shown[index]),
+            KeyCode::Enter => {
+                if let Some(checked) = &self.checked {
+                    let indices: Vec<_> = checked
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &on)| on.then_some(i))
+                        .collect();
+                    return (!indices.is_empty()).then_some(indices);
+                }
+                return self
+                    .selected
+                    .selected()
+                    .map(|index| vec![self.shown[index]]);
+            }
+            KeyCode::Char(' ') if self.checked.is_some() => self.toggle(),
             KeyCode::Up => self.step(-1),
             KeyCode::Down => self.step(1),
             KeyCode::PageUp => self.step(-10),
@@ -454,9 +500,12 @@ impl Prompt for Picker<'_> {
         frame.render_widget(Paragraph::new(heading("Choices", None)), head);
         let position = self.selected.selected().map_or(0, |index| index + 1);
         frame.render_widget(
-            Paragraph::new(format!("{position} of {}", self.shown.len()))
-                .style(theme.muted())
-                .alignment(Alignment::Right),
+            Paragraph::new(match &self.checked {
+                Some(checked) => format!("{} selected", checked.iter().filter(|&&on| on).count()),
+                None => format!("{position} of {}", self.shown.len()),
+            })
+            .style(theme.muted())
+            .alignment(Alignment::Right),
             head,
         );
         if self.shown.is_empty() {
@@ -470,7 +519,11 @@ impl Prompt for Picker<'_> {
         let columns = usize::from(list.width.saturating_sub(2));
         let rows = self.shown.iter().enumerate().map(|(row, index)| {
             let active = Some(row) == self.selected.selected();
-            let text = truncate(&printable(&self.options[*index]), columns);
+            let mut label = printable(&self.options[*index]);
+            if let Some(checked) = &self.checked {
+                label.insert_str(0, if checked[*index] { "[x] " } else { "[ ] " });
+            }
+            let text = truncate(&label, columns);
             Line::from(vec![
                 widgets::selection_bar(active),
                 if active {
@@ -486,6 +539,14 @@ impl Prompt for Picker<'_> {
     }
 
     fn hints(&self) -> Vec<Hint> {
+        if self.checked.is_some() {
+            return vec![
+                ("Space", "toggle"),
+                ("⏎", "confirm"),
+                ("↑↓", "browse"),
+                ("^U", "clear filter"),
+            ];
+        }
         vec![("⏎", "choose"), ("↑↓", "browse"), ("^U", "clear filter")]
     }
 }
@@ -887,6 +948,19 @@ mod tests {
     }
 
     #[test]
+    fn multiple_picker_keeps_checks_across_filters() {
+        let options = ["Alpha", "Beta", "Gamma"].map(String::from);
+        let mut picker = Picker::multiple("Agents", &options);
+        assert_eq!(enter(&mut picker), None);
+        type_text(&mut picker, " ");
+        assert!(screen(&mut picker, 60, 20).contains("[x] Alpha"));
+        type_text(&mut picker, "gam ");
+        assert_eq!(enter(&mut picker), Some(vec![0, 2]));
+        type_text(&mut picker, " ");
+        assert_eq!(enter(&mut picker), Some(vec![0]));
+    }
+
+    #[test]
     fn picker_filters_and_returns_the_original_position() {
         let options = ["Alpha env", "Beta env", "Gamma\u{1b}[31m key"].map(String::from);
         let mut picker = Picker::new("Choose an item", &options);
@@ -896,17 +970,17 @@ mod tests {
             shown.contains("▌ Beta env") && shown.contains("2 of 3"),
             "{shown}"
         );
-        assert_eq!(enter(&mut picker), Some(1));
+        assert_eq!(enter(&mut picker), Some(vec![1]));
         type_text(&mut picker, "KEY gam");
         assert!(screen(&mut picker, 60, 20).contains("1 of 1"));
-        assert_eq!(enter(&mut picker), Some(2));
+        assert_eq!(enter(&mut picker), Some(vec![2]));
         type_text(&mut picker, "zzz");
         assert!(screen(&mut picker, 60, 20).contains("Nothing matches"));
         assert_eq!(enter(&mut picker), None);
         press(&mut picker, KeyCode::Char('u'), KeyModifiers::CONTROL).unwrap();
         press(&mut picker, KeyCode::End, KeyModifiers::NONE).unwrap();
         press(&mut picker, KeyCode::Down, KeyModifiers::NONE).unwrap();
-        assert_eq!(enter(&mut picker), Some(2));
+        assert_eq!(enter(&mut picker), Some(vec![2]));
     }
 
     #[test]

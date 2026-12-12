@@ -2,7 +2,7 @@
 
 mod acp;
 mod commands;
-mod presets;
+pub(crate) mod presets;
 
 pub use commands::run;
 

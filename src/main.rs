@@ -24,6 +24,7 @@ fn main() -> std::process::ExitCode {
         Some(Command::Record(args)) => sensei::recorder::record(args),
         Some(Command::Secrets(args)) => sensei::secrets::run(args),
         Some(Command::Notes(args)) => sensei::notes::run(args),
+        Some(Command::Memory { command }) => command.run(),
         Some(Command::Mcp) => run_mcp(),
         Some(Command::Agent { command }) => sensei::agent::run(command),
         Some(Command::Key { command }) => match command {

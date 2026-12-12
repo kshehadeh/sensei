@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod memory;
 pub mod notes;
 pub mod secrets;
 
@@ -35,6 +36,11 @@ pub enum Command {
     Notes(notes::NotesArgs),
     /// Serve the local memory store to an MCP client over stdio
     Mcp,
+    /// Configure agent memory instructions
+    Memory {
+        #[command(subcommand)]
+        command: memory::MemoryCommand,
+    },
     /// Choose the coding agent that Sensei asks for suggestions
     Agent {
         #[command(subcommand)]
