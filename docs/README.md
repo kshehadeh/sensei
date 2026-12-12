@@ -10,7 +10,7 @@ bun run build    # static output in out/
 ```
 
 Pages live in `app/`. The home page covers install. Recording, secret
-storage, and notes each have their own page. The terminal theme is in `app/globals.css`.
+storage, notes, and agent memory each have their own page. The terminal theme is in `app/globals.css`.
 
 Screenshots in `public/` are frames of the real workspace. Regenerate them
 from the repository root when those screens change:

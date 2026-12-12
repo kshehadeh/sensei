@@ -16,20 +16,20 @@ export default function Home() {
       </pre>
       <p className="tagline">
         Record what you hear on your Mac, keep files and text in a vault your other computers can pull
-        from, and keep markdown notes in Notion.
+        from, keep markdown notes in Notion, and share preferences across agent sessions.
       </p>
 
       <section id="what">
         <h2>what is this</h2>
         <p>
-          <code>sensei</code> is a terminal workspace with three capabilities.{" "}
+          <code>sensei</code> is a terminal workspace and command-line toolkit.{" "}
           <a href="/recording">Recording</a> captures macOS system playback, the microphone, or both into one
           WAV, and can transcribe it on your Mac. <a href="/secrets">Secrets</a> keeps files, folders, and
           text in 1Password so another computer with the same vault can use them.{" "}
           <a href="/notes">Notes</a> keeps markdown notes in Notion and shows only the ones in its Sensei
           database.
         </p>
-        <p>Run <code>sensei</code> with no arguments to open the workspace. Tab moves between the three.</p>
+        <p>Run <code>sensei</code> with no arguments to open the workspace. Tab switches between these three views. Agents access <a href="/memory">memory</a> over MCP.</p>
       </section>
 
       <section id="capabilities">
@@ -70,6 +70,12 @@ export default function Home() {
           alt="The Notes tab with Week review selected in a list of four notes"
           caption="Browse titles in the Sensei database and press Enter to read a note."
         />
+        <h3><a href="/memory">agent memory</a></h3>
+        <p>
+          Save a decision once and let another agent find it by meaning. Connect an MCP client,
+          then choose which agents should look up relevant details before asking you again.
+        </p>
+        <Term lines={["sensei memory setup --dry-run"]} />
       </section>
 
       <section id="install">
