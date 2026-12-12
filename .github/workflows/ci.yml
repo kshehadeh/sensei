@@ -22,7 +22,8 @@ jobs:
   check:
     name: Rust checks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # A cold Windows run builds native dependencies for lint, tests, and release.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -33,9 +34,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Rust
+        id: rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       - name: Install Task
         uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
         with:
@@ -58,8 +61,27 @@ jobs:
           distribution: goreleaser
           version: v2.20.3
           install-only: true
+      - name: Restore Windows build cache
+        if: runner.os == 'Windows'
+        id: windows-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ci-check-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            ci-check-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
       - name: Validate
         run: task check release:check
+      - name: Save Windows build cache
+        if: runner.os == 'Windows' && github.ref == 'refs/heads/main' && steps.windows-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ steps.windows-cache.outputs.cache-primary-key }}
 
   # Exercise the actual release build paths before a tag is pushed.
   snapshot:
