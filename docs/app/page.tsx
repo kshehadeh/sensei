@@ -66,6 +66,11 @@ export default function Home() {
           Read and write markdown notes that stay in Notion. Sensei lists only the notes in the database
           it manages. macOS, Linux, and Windows.
         </p>
+        <Shot
+          src="/notes/list.png"
+          alt="The Notes tab with Week review selected in a list of four notes"
+          caption="Browse titles in the Sensei database and press Enter to read a note."
+        />
       </section>
 
       <section id="install">

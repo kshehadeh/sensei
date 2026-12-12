@@ -3,6 +3,7 @@
 use super::{
     Workspace, draw,
     feature::Feature,
+    notes,
     recording::RecordingTab,
     secrets::{self, SecretsTab},
 };
@@ -61,6 +62,16 @@ pub(crate) fn render(dir: &Path) -> Result<()> {
         let mut features: Vec<Box<dyn Feature>> = vec![Box::new(recording), Box::new(tab)];
         paint(&mut features, 1, false, &font, &path)?;
         drop(keep);
+    }
+    for (name, tab) in notes::fixtures::scenes() {
+        let path = dir.join("notes").join(format!("{name}.png"));
+        let (_keep, recording) = empty_recording()?;
+        let mut features: Vec<Box<dyn Feature>> = vec![
+            Box::new(recording),
+            Box::new(SecretsTab::new(None)),
+            Box::new(tab),
+        ];
+        paint(&mut features, 2, false, &font, &path)?;
     }
     Ok(())
 }

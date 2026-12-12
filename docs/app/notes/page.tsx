@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { Keys, Prompt, Shell, Term } from "../components";
+import { Keys, Prompt, Shell, Shot, Term } from "../components";
 
 export const metadata: Metadata = { title: "Notes" };
 
@@ -37,6 +37,11 @@ export default function NotesPage() {
         lists only the pages in that database. Pages anywhere else stay hidden. Run <code>sensei notes</code>,
         or press Tab in the workspace. Notion is contacted only when you open this tab.
       </p>
+      <Shot
+        src="/notes/list.png"
+        alt="The Notes tab listing four notes, with dates and the Notion database shown for Week review"
+        caption="The list shows titles from the Sensei database. The selected note’s details are on the right."
+      />
 
       <h3>Connect Notion</h3>
       <ul>
@@ -75,6 +80,16 @@ export default function NotesPage() {
         The list shows titles only. Enter reads the markdown, and closing it forgets the text. Create and
         edit in the workspace, or pipe markdown to the command.
       </p>
+      <Shot
+        src="/notes/read.png"
+        alt="The Week review note open in a reader showing its Markdown headings and bullet lists"
+        caption="Press Enter to read a note, c to copy its markdown, or e to edit it."
+      />
+      <Shot
+        src="/notes/edit.png"
+        alt="The Notes editor with a title field and a multiline Markdown field for Week review"
+        caption="Press Tab to switch between the title and markdown fields, and Ctrl+S to save."
+      />
       <Term
         lines={[
           { c: "from the clipboard" },

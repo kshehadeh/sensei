@@ -25,6 +25,9 @@ use std::{sync::Arc, time::Instant};
 mod root;
 use root::RootPicker;
 
+#[cfg(feature = "screenshots")]
+pub(super) mod fixtures;
+
 pub(super) const WORKER_NAME: &str = "sensei-notes";
 const SPLIT_MIN_WIDTH: u16 = 84;
 const LABEL_WIDTH: usize = 10;

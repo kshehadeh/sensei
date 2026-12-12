@@ -20,7 +20,7 @@ cargo run --bin sensei-screenshots --features screenshots -- docs/public
 ```
 
 The generator uses fixture data only. It does not read your catalog, Keychain,
-or 1Password vault.
+1Password vault, or Notion workspace.
 
 ## Deploying
 
