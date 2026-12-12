@@ -102,7 +102,7 @@ that use an `mcpServers` configuration, add:
 
 Use the absolute path to the binary if the client doesn't inherit your `PATH`.
 The server uses the same encrypted `sensei.db` and catalog key as the rest of
-Sensei. The first add, update, or search downloads the small English
+Sensei. The first embedding operation downloads the small English
 `BAAI/bge-small-en-v1.5` embedding model from Hugging Face. The model is cached
 under `~/.config/sensei/models` by default; `FASTEMBED_CACHE_DIR` or `HF_HOME`
 can override that location. Memory text and queries stay local during embedding.
@@ -112,12 +112,47 @@ can override that location. Memory text and queries stay local during embedding.
 | `memory_add` | `text` and an optional project `scope`. Returns `id` and `revision`. |
 | `memory_search` | `query`, optional `scope`, and optional `limit` (1–20, default 5). Searches the named project plus global memories. Without a scope, searches global memories only. |
 | `memory_update` | `id`, last observed `revision`, and replacement `text`. Keeps the same scope and returns the new revision. |
+| `knowledge_search` | `query`, optional `sources` array, `connection` and `limit` (1–20, default 5). Returns the best passage per matching item and a `partial` flag. |
 | `memory_delete` | `id` and last observed `revision`. |
 
 Ask your agent to save a specific preference or decision, then ask it to find
 that memory later using different wording. Keep memories short (up to 1,000
 UTF-8 bytes). Project scope is a search filter within the local catalog. If an
 edit or deletion reports a stale revision, search again before retrying.
+
+### Search notes, transcripts and vault metadata
+
+Open **Settings → Memory** in the workspace. Use ↑/↓ to select a source
+and Space to toggle it. All sources start disabled. Enabling a source gives
+every connected Sensei MCP client access to its search results across projects.
+Review vault titles and tags for sensitive information before enabling a vault.
+
+Sensei stores local embeddings and references in the encrypted catalog.
+Note excerpts are fetched live from Notion. Transcript results include
+timestamps. Vault indexing uses only item titles, categories and tags from
+the item listing. Disabling a source erases its index and preserves originals
+and explicit memories.
+
+Press **s** to sync or **r** to rebuild the selected source. Uppercase
+**S** and **R** apply to all enabled sources. The interval row cycles through
+5, 15 (default), 30 and 60 minutes and manual mode. While the TUI or MCP
+server runs, a worker processes queued changes and checks for external edits
+when due. Manual mode still processes changes queued by Sensei.
+External changes may be missing or stale until the next successful sync.
+Use the CLI for an immediate sync without leaving a server running.
+
+```sh
+sensei memory index status
+sensei memory index enable transcripts
+sensei memory index enable notes --connection work
+sensei memory index enable secrets --connection personal
+sensei memory index configure --interval 30m
+sensei memory index configure --manual
+sensei memory index sync
+sensei memory index rebuild notes --connection work
+sensei memory index disable secrets --connection personal
+```
+
 
 ### Proactive recall
 
@@ -162,9 +197,9 @@ enforce the save policy or register itself with the client.
 ### Terminal workspace
 
 Run `sensei` (or `sensei tui`) in an interactive terminal to open the Ratatui
-workspace. The header shows the **Recording**, [**Secrets**](#secrets-tab), and
-[**Notes**](#notes-tab) tabs and a live status: the library size, or a red `● REC` clock while capturing,
-which stays visible on either tab.
+workspace. The header shows **Recording**, [**Secrets**](#secrets-tab),
+[**Notes**](#notes-tab) and [**Settings**](#search-notes-transcripts-and-vault-metadata).
+The red `● REC` clock stays visible across tabs while capturing.
 Recordings are listed on the left with their length and date; the selected
 recording's details and metadata are on the right. Below 84 columns the panes
 stack vertically, and below 60×16 the workspace asks you to resize. The footer

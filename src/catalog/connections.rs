@@ -216,6 +216,14 @@ fn write_connections(db: &Connection, kind: &str, stored: &StoredConnections) ->
             stored.default_id
         );
     }
+    for (id, old) in read_connections(db, kind)?.connections {
+        if stored.connections.get(&id) != Some(&old) {
+            db.execute(
+                "DELETE FROM knowledge_jobs WHERE kind=? AND conn=?",
+                params![kind, id],
+            )?;
+        }
+    }
     db.execute(
         "DELETE FROM config_connections WHERE kind = ?1",
         params![kind],

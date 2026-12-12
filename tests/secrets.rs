@@ -444,6 +444,7 @@ fn adapter_round_trips_content() {
         let result = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "adapter_round_trips_content", "--nocapture"])
             .env("SENSEI_TEST_WORLD", world.dir.path())
+            .env("SENSEI_CATALOG", world.dir.path().join("adapter.db"))
             .env("SENSEI_SECRETS_OP_BIN", &world.op)
             .output()
             .unwrap();

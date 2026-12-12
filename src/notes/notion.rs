@@ -640,13 +640,14 @@ impl Provider for Notion {
                 }
                 notes.push(summary_of(result)?);
             }
-            if page["has_more"].as_bool() != Some(true) {
+            if !page["has_more"]
+                .as_bool()
+                .context("Missing pagination state")?
+            {
                 break;
             }
             cursor = page["next_cursor"].as_str().map(str::to_string);
-            if cursor.is_none() {
-                break;
-            }
+            ensure!(cursor.is_some(), "Missing pagination cursor");
         }
         Ok(notes)
     }
@@ -676,6 +677,7 @@ impl Provider for Notion {
                 "markdown_version": "v2"
             })),
         )?;
+        crate::catalog::knowledge::changed("data_source_id", &self.data_source_id, None);
         summary_of(&page)
     }
 
@@ -735,6 +737,7 @@ impl Provider for Notion {
                     }
                 })?;
         }
+        crate::catalog::knowledge::changed("data_source_id", &self.data_source_id, Some(id));
         Ok(())
     }
 
@@ -745,6 +748,7 @@ impl Provider for Notion {
             &format!("/v1/pages/{id}"),
             Some(&json!({"in_trash": true})),
         )?;
+        crate::catalog::knowledge::changed("data_source_id", &self.data_source_id, Some(id));
         Ok(())
     }
 

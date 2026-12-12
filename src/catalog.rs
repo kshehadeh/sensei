@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 
 mod connections;
 mod encryption;
+pub mod knowledge;
 mod memories;
 
 pub use connections::{StoredConnection, StoredConnections};
 pub(crate) use memories::{MemoryHit, MemoryVersion};
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 pub struct Catalog(Connection);
 
@@ -194,6 +195,9 @@ impl Catalog {
                  CREATE INDEX memory_entries_model_scope ON memory_entries(embedding_model, scope);
                  PRAGMA user_version = 6;",
             )?;
+        }
+        if version < 7 {
+            transaction.execute_batch(include_str!("catalog/knowledge.sql"))?;
         }
         transaction.commit()?;
         Ok(Self(connection))

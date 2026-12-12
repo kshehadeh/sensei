@@ -6,6 +6,7 @@ rust-version = "1.88"
 description = "Record audio on macOS, use files and text stored in 1Password, and keep markdown notes in Notion"
 
 [dependencies]
+sha2 = "0.10"
 anyhow = "1"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 candle-core = { version = "0.11", default-features = false }
@@ -13,6 +14,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 dirs = "6"
+hf-hub = { version = "0.5", default-features = false, features = ["ureq"] }
 fastembed = { version = "7.8.2", default-features = false, features = ["bert-text", "fancy-regex"] }
 fs4 = "1"
 gethostname = "1"

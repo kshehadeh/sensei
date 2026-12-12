@@ -49,6 +49,7 @@ fn stdio_server_lists_memory_tools_without_loading_a_model() {
     assert_eq!(
         tool_names,
         [
+            "knowledge_search",
             "memory_add",
             "memory_delete",
             "memory_search",

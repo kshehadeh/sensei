@@ -7,6 +7,7 @@ mod notes;
 pub(crate) mod prompt;
 mod recording;
 mod secrets;
+mod settings;
 #[cfg(feature = "screenshots")]
 mod shots;
 mod theme;
@@ -201,10 +202,12 @@ fn run_on(
         .context("Cannot install shutdown handler")?;
     // Declared before the terminal guard so the screen is restored before
     // features wait for their workers.
+    crate::catalog::knowledge::start();
     let mut workspace = Workspace::new(vec![
         feature::deferred("Recording", || Ok(Box::new(RecordingTab::new()?))),
         Box::new(SecretsTab::new(secrets)),
         Box::new(NotesTab::new(notes_connection)),
+        feature::deferred("Settings", settings::open),
     ]);
     workspace.select(selected);
     let previous_hook = std::panic::take_hook();

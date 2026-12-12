@@ -7,6 +7,7 @@ use sensei::{
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
+    configure_model_cache();
     let result = match cli.command {
         None | Some(Command::Tui) => sensei::tui::run(),
         Some(Command::Devices) => sensei::backend::devices().map(|devices| {
@@ -25,7 +26,7 @@ fn main() -> std::process::ExitCode {
         Some(Command::Secrets(args)) => sensei::secrets::run(args),
         Some(Command::Notes(args)) => sensei::notes::run(args),
         Some(Command::Memory { command }) => command.run(),
-        Some(Command::Mcp) => run_mcp(),
+        Some(Command::Mcp) => sensei::mcp::run(),
         Some(Command::Agent { command }) => sensei::agent::run(command),
         Some(Command::Key { command }) => match command {
             KeyCommand::Export { file } => Catalog::export_key(&file)
@@ -51,12 +52,14 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run_mcp() -> anyhow::Result<()> {
+fn configure_model_cache() {
     if std::env::var_os("FASTEMBED_CACHE_DIR").is_none() && std::env::var_os("HF_HOME").is_none() {
-        let cache = sensei::paths::sensei_dir()?.join("models");
+        let Ok(dir) = sensei::paths::sensei_dir() else {
+            return;
+        };
+        let cache = dir.join("models");
         // FastEmbed's Candle backend configures its cache through the environment.
         // SAFETY: This runs on the main thread before starting the Tokio runtime or any workers.
         unsafe { std::env::set_var("FASTEMBED_CACHE_DIR", cache) };
     }
-    sensei::mcp::run()
 }

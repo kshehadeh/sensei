@@ -31,3 +31,6 @@
 # Local environment
 .env
 .env.*
+
+# Local FastEmbed model cache
+/.fastembed_cache/

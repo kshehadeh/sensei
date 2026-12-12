@@ -272,7 +272,17 @@ impl<R: Runner> OnePassword<R> {
     }
 
     fn op(&self, input: Option<Input>, args: &[&str]) -> Result<Zeroizing<Vec<u8>>> {
-        self.runner.run(input, &with_account(args, &self.account))
+        let result = self.runner.run(input, &with_account(args, &self.account))?;
+        if matches!(args.first(), Some(&"item" | &"document"))
+            && matches!(args.get(1), Some(&"create" | &"edit" | &"delete"))
+        {
+            crate::catalog::knowledge::changed(
+                "vault_id",
+                &self.vault,
+                args.get(2).copied().filter(|id| *id != "-"),
+            );
+        }
+        Ok(result)
     }
 
     fn item_json(&self, id: &str, reveal: bool) -> Result<Zeroizing<Vec<u8>>> {
@@ -952,6 +962,20 @@ mod tests {
         assert_eq!(detail.fields[1].section, "Server");
         assert!(calls(&op).iter().all(|(args, _)| !args.contains("reveal")));
         assert!(adapter(&[]).list_items().unwrap().is_empty());
+    }
+
+    #[test]
+    fn knowledge_uses_only_listing_metadata() {
+        let op = adapter(&[(
+            "item list",
+            r#"[{"id":"1","title":"Demo","category":"LOGIN","tags":["work"],"fields":[{"value":"never-index"}],"notesPlain":"never-index"}]"#,
+        )]);
+        let items = crate::catalog::knowledge::vault_metadata(&op).unwrap();
+        assert_eq!(
+            items,
+            vec![("1".into(), "Demo".into(), "Login work".into())]
+        );
+        assert_eq!(calls(&op).len(), 1);
     }
 
     #[test]
