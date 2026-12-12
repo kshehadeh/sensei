@@ -23,7 +23,7 @@ use std::{
 
 const PROTOCOL: u64 = 1;
 const POLL: Duration = Duration::from_millis(50);
-/// How long an agent may take to stop by itself.
+/// How long to wait for agent shutdown or for its stderr to finish draining.
 const GRACE: Duration = Duration::from_secs(1);
 /// Limits on what a misbehaving agent can make Sensei keep in memory.
 const MAX_LINE: u64 = 8 << 20;
@@ -81,7 +81,7 @@ pub fn ask(launch: &Launch, prompt: &str, control: &Control) -> Result<String> {
     let mut child = command
         .spawn()
         .with_context(|| format!("Cannot start {} ({})", launch.name, launch.command_line()))?;
-    let errors = keep_errors(child.stderr.take().context("Missing agent errors")?);
+    let (errors, drained) = keep_errors(child.stderr.take().context("Missing agent errors")?);
     let mut connection = Connection {
         outgoing: write_lines(child.stdin.take().context("Missing agent input")?),
         incoming: read_lines(child.stdout.take().context("Missing agent output")?),
@@ -98,6 +98,9 @@ pub fn ask(launch: &Launch, prompt: &str, control: &Control) -> Result<String> {
         if error.is::<Cancelled>() {
             return error;
         }
+        // Process exit and stdout EOF can both precede the stderr reader.
+        // Bound the wait because a descendant may still hold the pipe open.
+        let _ = drained.recv_timeout(GRACE);
         let errors = errors
             .lock()
             .map(|errors| errors.clone())
@@ -164,9 +167,10 @@ fn read_lines(stdout: impl Read + Send + 'static) -> Receiver<Value> {
 }
 
 /// Keep the end of what the agent prints as errors, to explain a failure.
-fn keep_errors(mut stderr: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+fn keep_errors(mut stderr: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, Receiver<()>) {
     let kept = Arc::new(Mutex::new(vec![]));
     let shared = kept.clone();
+    let (done, drained) = mpsc::channel();
     thread::spawn(move || {
         let mut buffer = [0; 1024];
         while let Ok(count @ 1..) = stderr.read(&mut buffer) {
@@ -175,8 +179,9 @@ fn keep_errors(mut stderr: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
             let excess = kept.len().saturating_sub(MAX_ERRORS);
             kept.drain(..excess);
         }
+        let _ = done.send(());
     });
-    kept
+    (kept, drained)
 }
 
 struct Connection<'a> {
