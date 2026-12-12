@@ -4,8 +4,89 @@
 use super::super::{theme::Theme, widgets::push_span};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use ratatui::prelude::*;
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
+
+const OPTIONS: Options = Options::ENABLE_STRIKETHROUGH
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_TABLES)
+    .union(Options::ENABLE_MATH);
+
+/// Notion v2 returns simple inline formatting as tags even when the note was
+/// written with Markdown delimiters. Convert pairs that can be expressed
+/// unambiguously; leave literal HTML, code, and other Notion tags intact.
+pub(super) fn display_source(source: &str) -> Cow<'_, str> {
+    let mut opening = None;
+    let mut literal_until = None;
+    let mut written = 0;
+    let mut output = String::new();
+    for (event, range) in Parser::new_ext(source, OPTIONS).into_offset_iter() {
+        match event {
+            Event::InlineHtml(tag) => {
+                if let Some(closing) = literal_until {
+                    if tag.as_ref() == closing {
+                        literal_until = None;
+                    }
+                    continue;
+                }
+                if let Some((start, closing, marker)) = opening.take() {
+                    if tag.as_ref() == closing && can_replace(source, &start, &range) {
+                        output.push_str(&source[written..start.start]);
+                        output.push_str(marker);
+                        output.push_str(&source[start.end..range.start]);
+                        output.push_str(marker);
+                        written = range.end;
+                    }
+                }
+                opening = match tag.as_ref() {
+                    "<b>" => Some((range, "</b>", "**")),
+                    "<i>" => Some((range, "</i>", "*")),
+                    "<s>" => Some((range, "</s>", "~~")),
+                    _ => None,
+                };
+                literal_until = match tag.as_ref() {
+                    "<code>" => Some("</code>"),
+                    tag if tag.starts_with("<mention ") && !tag.ends_with("/>") => {
+                        Some("</mention>")
+                    }
+                    _ => None,
+                };
+            }
+            Event::Text(_) => {}
+            _ => opening = None,
+        }
+    }
+    if written == 0 {
+        Cow::Borrowed(source)
+    } else {
+        output.push_str(&source[written..]);
+        Cow::Owned(output)
+    }
+}
+
+fn can_replace(source: &str, open: &Range<usize>, close: &Range<usize>) -> bool {
+    let content = &source[open.end..close.start];
+    let edge = |inside: Option<char>, outside: Option<char>| {
+        inside.is_some_and(|inside| {
+            !inside.is_whitespace()
+                && outside.is_none_or(|outside| {
+                    !matches!(outside, '*' | '~' | '\\' | '<' | '>')
+                        && (inside.is_alphanumeric()
+                            || outside.is_whitespace()
+                            || outside.is_ascii_punctuation())
+                })
+        })
+    };
+    !content.contains(['*', '~', '\\', '<', '>'])
+        && edge(
+            content.chars().next(),
+            source[..open.start].chars().next_back(),
+        )
+        && edge(
+            content.chars().next_back(),
+            source[close.end..].chars().next(),
+        )
+}
 
 #[derive(Clone)]
 pub(super) struct Highlights(Vec<(Range<usize>, Style)>);
@@ -13,9 +94,7 @@ pub(super) struct Highlights(Vec<(Range<usize>, Style)>);
 impl Highlights {
     pub(super) fn new(source: &str, theme: Theme) -> Self {
         let mut ranges = Vec::new();
-        let options =
-            Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
-        for (event, mut range) in Parser::new_ext(source, options).into_offset_iter() {
+        for (event, mut range) in Parser::new_ext(source, OPTIONS).into_offset_iter() {
             let style = match event {
                 Event::Start(Tag::Heading { .. }) => theme.accent().bold(),
                 Event::Start(Tag::Strong) => Style::new().bold(),
@@ -96,6 +175,25 @@ impl Highlights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shows_simple_notion_formatting_as_markdown_without_touching_literals() {
+        let source = "<b>Bold!</b> and <i>italic</i> and <s>old</s>.";
+        assert_eq!(
+            display_source(source),
+            "**Bold!** and *italic* and ~~old~~."
+        );
+
+        let literals = concat!(
+            "`<b>backticks</b>` and <code>literal <b>code</b></code>\n\n",
+            "```html\n<b>fenced</b>\n```\n\n",
+            "\\<b>escaped\\</b> and $<b>math</b>$\n\n",
+            "<mention url=\"https://example.com\">Literal <b>label</b></mention>\n\n",
+            "<b> edge whitespace </b> or <b>unclosed\n\n",
+            "<u>underline</u>",
+        );
+        assert!(matches!(display_source(literals), Cow::Borrowed(_)));
+    }
 
     #[test]
     fn highlights_raw_markdown_without_treating_code_as_markup() {

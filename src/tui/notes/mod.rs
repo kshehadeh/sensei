@@ -20,11 +20,11 @@ use ratatui::{
         Block, BorderType, HighlightSpacing, List, ListItem, ListState, Padding, Paragraph, Wrap,
     },
 };
-use std::{sync::Arc, time::Instant};
+use std::{borrow::Cow, sync::Arc, time::Instant};
 
 mod markdown;
 mod root;
-use markdown::Highlights;
+use markdown::{Highlights, display_source};
 use root::RootPicker;
 
 #[cfg(feature = "screenshots")]
@@ -91,6 +91,8 @@ struct Existing {
     updated: Option<DateTime<Utc>>,
     original_title: String,
     original_body: String,
+    /// The provider's original spelling, if it differs from the draft.
+    raw_body: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -115,16 +117,21 @@ impl Draft {
     }
 
     fn edit(note: &Summary, markdown: &str) -> Self {
+        let (body, raw_body) = match display_source(markdown) {
+            Cow::Borrowed(source) => (source.to_owned(), None),
+            Cow::Owned(source) => (source, Some(Arc::from(markdown))),
+        };
         Self {
             title: TextField::from(note.title.clone()),
-            body: TextField::from(markdown.to_string()),
+            body: TextField::from(body.clone()),
             highlights: None,
             focus: 1,
             existing: Some(Existing {
                 id: note.id.clone(),
                 updated: note.updated,
                 original_title: note.title.clone(),
-                original_body: markdown.to_string(),
+                original_body: body,
+                raw_body,
             }),
         }
     }
@@ -139,6 +146,7 @@ enum Modal {
     View {
         note: Summary,
         markdown: String,
+        shown_markdown: Option<String>,
         highlights: Highlights,
         scroll: u16,
     },
@@ -411,10 +419,18 @@ impl NotesTab {
                 self.modal = Some(if edit {
                     Modal::Draft(Draft::edit(&note, &markdown))
                 } else {
+                    let shown_markdown = match display_source(&markdown) {
+                        Cow::Borrowed(_) => None,
+                        Cow::Owned(source) => Some(source),
+                    };
                     Modal::View {
                         note,
-                        highlights: Highlights::new(&markdown, theme()),
+                        highlights: Highlights::new(
+                            shown_markdown.as_deref().unwrap_or(&markdown),
+                            theme(),
+                        ),
                         markdown,
+                        shown_markdown,
                         scroll: 0,
                     }
                 });
@@ -531,7 +547,12 @@ impl NotesTab {
         self.start(Work::Change(Some(restore)), label, move |notes, _| {
             let summary = match &editing {
                 Some(existing) => {
-                    notes.update(&existing.id, existing.updated, &title, &body)?;
+                    let body_to_save = if existing.original_body == body {
+                        existing.raw_body.as_deref().unwrap_or(&body)
+                    } else {
+                        &body
+                    };
+                    notes.update(&existing.id, existing.updated, &title, body_to_save)?;
                     Summary {
                         id: existing.id.clone(),
                         title,
@@ -970,6 +991,7 @@ impl NotesTab {
             Modal::View {
                 note,
                 markdown,
+                shown_markdown,
                 highlights,
                 mut scroll,
             } => {
@@ -995,6 +1017,7 @@ impl NotesTab {
                 self.modal = Some(Modal::View {
                     note,
                     markdown,
+                    shown_markdown,
                     highlights,
                     scroll,
                 });
@@ -1223,12 +1246,13 @@ impl NotesTab {
             Some(Modal::View {
                 note,
                 markdown,
+                shown_markdown,
                 highlights,
                 scroll,
             }) => {
                 let title = truncate(&note.title, 48);
                 let inner = widgets::dialog(frame, area, &title, fitted_area(area), None);
-                let lines = highlights.lines(markdown, theme);
+                let lines = highlights.lines(shown_markdown.as_deref().unwrap_or(markdown), theme);
                 widgets::scroll_lines(frame, area, inner, lines, scroll);
             }
             Some(Modal::Draft(draft)) => {

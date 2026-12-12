@@ -289,6 +289,30 @@ fn markdown_highlighting_updates_as_the_draft_is_edited() {
 }
 
 #[test]
+fn notion_bold_is_shown_as_markdown_and_a_rename_keeps_the_original_body() {
+    let (memory, mut tab) = loaded();
+    let raw = "<b>Important</b>\n\n`<b>literal</b>`";
+    memory.lock().unwrap().bodies[1].1 = raw.into();
+
+    press(&mut tab, KeyCode::Enter);
+    settle(&mut tab);
+    let shown = screen(&mut tab, 80, 24);
+    assert!(shown.contains("**Important**"), "{shown}");
+    assert!(shown.contains("`<b>literal</b>`"), "{shown}");
+
+    press(&mut tab, KeyCode::Char('e'));
+    let shown = screen(&mut tab, 80, 24);
+    assert!(shown.contains("**Important**"), "{shown}");
+    press(&mut tab, KeyCode::Tab);
+    type_text(&mut tab, " renamed");
+    control(&mut tab, 's');
+    settle(&mut tab);
+    let memory = memory.lock().unwrap();
+    assert_eq!(memory.notes[1].title, "Newer note renamed");
+    assert_eq!(memory.bodies[1].1, raw);
+}
+
+#[test]
 fn creates_a_note_from_the_editor() {
     let (memory, mut tab) = loaded();
     press(&mut tab, KeyCode::Char('n'));
