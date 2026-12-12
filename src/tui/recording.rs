@@ -13,7 +13,7 @@ use crate::{
     recorder::Event,
     transcription::{self, Job, Segment},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -84,6 +84,7 @@ enum Modal {
     },
     Import(TextField),
     Transcript {
+        id: i64,
         segments: Vec<Segment>,
         scroll: u16,
     },
@@ -340,6 +341,7 @@ impl RecordingTab {
         if !segments.is_empty() {
             self.has_transcript = true;
             self.modal = Some(Modal::Transcript {
+                id,
                 segments,
                 scroll: 0,
             });
@@ -536,6 +538,7 @@ impl RecordingTab {
         match modal {
             Modal::Help => {}
             Modal::Transcript {
+                id,
                 segments,
                 mut scroll,
             } => {
@@ -546,8 +549,15 @@ impl RecordingTab {
                     KeyCode::PageUp => scroll.saturating_sub(8),
                     KeyCode::Home => 0,
                     KeyCode::End => u16::MAX,
-                    KeyCode::Char('c') if key.modifiers.is_empty() => {
-                        match self.copy_transcript(&segments) {
+                    KeyCode::Char('c' | 'p') if key.modifiers.is_empty() => {
+                        let text = if key.code == KeyCode::Char('p') {
+                            self.catalog.transcript_note(id).and_then(|body| {
+                                body.context("The transcript note is no longer available")
+                            })
+                        } else {
+                            Ok(transcript_text(&segments))
+                        };
+                        match text.and_then(|text| self.copy_transcript(text)) {
                             Ok(()) => self.notify(Tone::Success, "Transcript copied to clipboard"),
                             Err(error) => {
                                 self.notify(Tone::Error, format!("Cannot copy transcript: {error}"))
@@ -557,7 +567,11 @@ impl RecordingTab {
                     }
                     _ => scroll,
                 };
-                self.modal = Some(Modal::Transcript { segments, scroll });
+                self.modal = Some(Modal::Transcript {
+                    id,
+                    segments,
+                    scroll,
+                });
             }
             Modal::Rename { id, mut value } => {
                 if key.code == KeyCode::Enter {
@@ -982,7 +996,9 @@ impl RecordingTab {
                 let inner = widgets::dialog(frame, area, "Keyboard shortcuts", (68, 28), None);
                 frame.render_widget(Paragraph::new(help_lines()), inner);
             }
-            Modal::Transcript { segments, scroll } => {
+            Modal::Transcript {
+                segments, scroll, ..
+            } => {
                 let inner = widgets::dialog(frame, area, "Transcript", (96, area.height), None);
                 let lines = segments
                     .iter()
@@ -1007,13 +1023,13 @@ impl RecordingTab {
         }
     }
 
-    fn copy_transcript(&mut self, segments: &[Segment]) -> Result<()> {
+    fn copy_transcript(&mut self, text: String) -> Result<()> {
         // On Linux the clipboard handle must stay alive to serve paste requests.
         let clipboard = match &mut self.clipboard {
             Some(clipboard) => clipboard,
             None => self.clipboard.insert(arboard::Clipboard::new()?),
         };
-        clipboard.set_text(transcript_text(segments))?;
+        clipboard.set_text(text)?;
         Ok(())
     }
 
@@ -1270,6 +1286,7 @@ impl Feature for RecordingTab {
             Some(Modal::Transcript { .. }) => (
                 vec![
                     ("c", "copy transcript"),
+                    ("p", "copy plain text"),
                     ("↑↓", "scroll"),
                     ("PgUp/PgDn", "page"),
                 ],
@@ -1698,6 +1715,7 @@ fn help_lines() -> Vec<Line<'static>> {
         row("r", "Refresh library"),
         row("t", "Transcribe or view selected recording"),
         row("c", "Copy the full transcript while viewing it"),
+        row("p", "Copy the transcript note without timestamps"),
         row("e", "Rename selected recording"),
         row("d  Delete", "Move selected recording to Trash"),
         Line::default(),
@@ -2029,6 +2047,7 @@ mod tests {
         assert!(
             snapshot(&mut tab, 100, 30).contains("00:00:01.000–00:00:03.000 Saved in the catalog.")
         );
+        assert!(tab.hints().0.contains(&("p", "copy plain text")));
         assert!(tab.transcription.is_none());
     }
 

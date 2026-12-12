@@ -9,8 +9,8 @@ A Rust CLI and full-screen terminal workspace with three features:
   service, or virtual audio driver is required.
 - **[Secrets](#secrets)** keeps files, folders, and text in 1Password, so your other
   computers can use them.
-- **[Notes](#notes)** keeps markdown notes in Notion. Sensei does not store
-  the text, and it only shows notes in the database it manages.
+- **[Notes](#notes)** keeps markdown notes in Notion and only shows notes in the
+  database it manages.
 
 Recording works on macOS only. Secrets and notes work on macOS and Linux, and are
 built but less tested on Windows.
@@ -126,6 +126,7 @@ monochrome theme that uses bold, dim, and reverse video instead.
 | a | Add or update a custom metadata key/value pair on the selected recording |
 | t | Transcribe the selected WAV or view its saved transcript |
 | c | Copy the full timestamped transcript while viewing it |
+| p | Copy the transcript note without timestamps while viewing it |
 | i | Import a WAV by path (no copy or move) |
 | r | Refresh library: discover recordings in the recordings folder |
 | PgUp / PgDn | Scroll recording details |
@@ -160,7 +161,9 @@ capture starts or a pending stop can finish.
 Select a saved or imported WAV and press `t` to transcribe it with Apple's
 on-device Speech framework. When it finishes, press `t` again to open the
 timestamped transcript. Use the arrow keys or PgUp/PgDn to scroll. Press `c`
-to copy the entire timestamped transcript to the system clipboard.
+to copy the entire timestamped transcript to the system clipboard, or `p` to
+copy its plain-text note. Each transcript has a note in the encrypted catalog,
+linked to the recording. Existing transcripts get notes automatically on upgrade.
 
 Live transcription is off by default. In the new-recording source picker
 (`n`), press `t` before starting to enable it for that recording. The preview
@@ -250,7 +253,8 @@ timestamped text by recording. Future features should use their own
 command prefix. Schema changes are versioned and applied transactionally.
 Schema v2 adds an optional display name; v3 adds transcripts. Schema v4 adds
 `config_connections`, `config_connection_settings`, and `config_preferences`
-for notes and secrets. Existing recordings, metadata, and transcripts stay.
+for notes and secrets. Schema v5 adds `notes_entries` and a recording's
+`transcript_note_id`, preserving the existing timestamped segments.
 
 New Sensei settings go in this database. A new connection kind reuses the
 connection tables. A plain setting uses `config_preferences`. A new shape gets

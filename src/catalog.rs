@@ -1,7 +1,7 @@
 use crate::transcription::Segment;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
 mod connections;
@@ -9,7 +9,7 @@ mod encryption;
 
 pub use connections::{StoredConnection, StoredConnections};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 pub struct Catalog(Connection);
 
@@ -153,6 +153,29 @@ impl Catalog {
                 );
                 PRAGMA user_version = 4;",
             )?;
+        }
+        if version <= 4 {
+            transaction.execute_batch(
+                "CREATE TABLE notes_entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    body TEXT NOT NULL
+                );
+                ALTER TABLE record_recordings ADD COLUMN transcript_note_id INTEGER
+                    REFERENCES notes_entries(id);
+                CREATE UNIQUE INDEX record_transcript_note
+                    ON record_recordings(transcript_note_id) WHERE transcript_note_id IS NOT NULL;
+                CREATE TRIGGER record_delete_transcript_note AFTER DELETE ON record_recordings
+                    WHEN OLD.transcript_note_id IS NOT NULL
+                BEGIN
+                    DELETE FROM notes_entries WHERE id = OLD.transcript_note_id;
+                END;
+                PRAGMA user_version = 5;",
+            )?;
+            let mut statement = transaction
+                .prepare("SELECT DISTINCT recording_id FROM record_transcript_segments")?;
+            for id in statement.query_map([], |row| row.get(0))? {
+                Self::write_transcript_note(&transaction, id?)?;
+            }
         }
         transaction.commit()?;
         Ok(Self(connection))
@@ -302,6 +325,19 @@ impl Catalog {
         )?)
     }
 
+    pub fn transcript_note(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT notes_entries.body FROM record_recordings
+                 JOIN notes_entries ON notes_entries.id = record_recordings.transcript_note_id
+                 WHERE record_recordings.id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn save_transcript(&mut self, id: i64, segments: &[Segment]) -> Result<()> {
         ensure!(!segments.is_empty(), "No speech detected");
         let transaction = self.0.transaction()?;
@@ -324,7 +360,30 @@ impl Catalog {
                 ])?;
             }
         }
+        Self::write_transcript_note(&transaction, id)?;
         transaction.commit()?;
+        Ok(())
+    }
+
+    fn write_transcript_note(connection: &Connection, id: i64) -> Result<()> {
+        let note_id: i64 = connection.query_row(
+            "INSERT INTO notes_entries(id, body)
+             SELECT transcript_note_id, (
+                 SELECT coalesce(group_concat(
+                     nullif(trim(text, char(9, 10, 11, 12, 13, 32)), ''), ' ' ORDER BY sequence
+                 ), '')
+                 FROM record_transcript_segments WHERE recording_id = ?1
+             )
+             FROM record_recordings WHERE id = ?1
+             ON CONFLICT(id) DO UPDATE SET body = excluded.body
+             RETURNING id",
+            [id],
+            |row| row.get(0),
+        )?;
+        connection.execute(
+            "UPDATE record_recordings SET transcript_note_id = ?2 WHERE id = ?1",
+            params![id, note_id],
+        )?;
         Ok(())
     }
 
@@ -352,8 +411,8 @@ impl Catalog {
         Ok(())
     }
 
-    /// Remove a recording and its metadata from the catalog. The audio file
-    /// is left untouched; callers decide what happens to it.
+    /// Remove a recording, its metadata, and its transcript from the catalog.
+    /// The audio file is left untouched; callers decide what happens to it.
     pub fn remove(&self, id: i64) -> Result<()> {
         self.0
             .execute("DELETE FROM record_recordings WHERE id = ?1", [id])?;
@@ -464,6 +523,10 @@ mod tests {
         catalog.save_transcript(id, &segments).unwrap();
         assert!(catalog.save_transcript(id, &[]).is_err());
         assert_eq!(catalog.transcript(id).unwrap(), segments);
+        assert_eq!(
+            catalog.transcript_note(id).unwrap().as_deref(),
+            Some("Bonjour !")
+        );
         let new_id = catalog
             .captured(&path, Utc::now(), "system", false, None)
             .unwrap();
@@ -471,7 +534,13 @@ mod tests {
         assert!(catalog.metadata(new_id).unwrap().is_empty());
         assert!(!catalog.has_transcript(id).unwrap());
         assert!(!catalog.has_transcript(new_id).unwrap());
+        assert!(catalog.transcript_note(new_id).unwrap().is_none());
         assert!(catalog.save_transcript(id, &segments).is_err());
+        let notes: i64 = catalog
+            .0
+            .query_row("SELECT count(*) FROM notes_entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(notes, 0);
         assert_eq!(catalog.list().unwrap()[0].status, "complete");
         catalog
             .captured(&path, Utc::now(), "both", true, Some("  Standup  "))
@@ -479,7 +548,10 @@ mod tests {
         assert_eq!(catalog.list().unwrap()[0].status, "partial");
         assert_eq!(catalog.list().unwrap()[0].name.as_deref(), Some("Standup"));
         assert!(catalog.import(&dir.path().join("missing.wav")).is_err());
-        catalog.0.pragma_update(None, "user_version", 5).unwrap();
+        catalog
+            .0
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
         assert!(Catalog::open_for_tests(&dir.path().join("sensei.db")).is_err());
     }
 
@@ -526,6 +598,63 @@ mod tests {
     }
 
     #[test]
+    fn v4_migration_backfills_transcript_notes_and_resaving_updates_the_same_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sensei.db");
+        let mut legacy = Catalog::open_for_tests(&db).unwrap();
+        let audio = dir.path().join("audio.wav");
+        wav(&audio);
+        let id = legacy.import(&audio).unwrap();
+        legacy
+            .0
+            .execute_batch(
+                "DROP TRIGGER record_delete_transcript_note;
+                 DROP INDEX record_transcript_note;
+                 ALTER TABLE record_recordings DROP COLUMN transcript_note_id;
+                 DROP TABLE notes_entries;
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        legacy
+            .0
+            .execute(
+                "INSERT INTO record_transcript_segments VALUES
+                    (?1, 1, 1.0, 2.0, ' 世界'),
+                    (?1, 0, 0.0, 1.0, ' Bonjour! ')",
+                [id],
+            )
+            .unwrap();
+        let mut segments = legacy.transcript(id).unwrap();
+        drop(legacy);
+
+        let mut catalog = Catalog::open_for_tests(&db).unwrap();
+        assert_eq!(catalog.transcript(id).unwrap(), segments);
+        assert_eq!(
+            catalog.transcript_note(id).unwrap().as_deref(),
+            Some("Bonjour! 世界")
+        );
+        let note_id = |catalog: &Catalog| {
+            catalog
+                .0
+                .query_row(
+                    "SELECT transcript_note_id FROM record_recordings WHERE id = ?1",
+                    [id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let original_note_id = note_id(&catalog);
+        segments[0].text = " Hello,\nthere! ".into();
+        catalog.save_transcript(id, &segments).unwrap();
+        assert_eq!(catalog.transcript(id).unwrap(), segments);
+        assert_eq!(
+            catalog.transcript_note(id).unwrap().as_deref(),
+            Some("Hello,\nthere! 世界")
+        );
+        assert_eq!(note_id(&catalog), original_note_id);
+    }
+
+    #[test]
     fn plaintext_catalog_is_replaced_with_verified_encrypted_data() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sensei.db");
@@ -554,6 +683,10 @@ mod tests {
 
         let mut catalog = Catalog::open_for_tests(&db).unwrap();
         assert_eq!(catalog.transcript(id).unwrap(), segments);
+        assert_eq!(
+            catalog.transcript_note(id).unwrap().as_deref(),
+            Some("Private transcript")
+        );
         assert_eq!(
             catalog.list().unwrap()[0].name.as_deref(),
             Some("Private title")
@@ -596,7 +729,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sensei.db");
         let legacy = Connection::open(&db).unwrap();
-        legacy.pragma_update(None, "user_version", 5).unwrap();
+        legacy
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
         drop(legacy);
         let original = std::fs::read(&db).unwrap();
 
