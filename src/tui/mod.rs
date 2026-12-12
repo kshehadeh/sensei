@@ -2,6 +2,7 @@ mod capture;
 mod editor;
 mod feature;
 mod job;
+mod mouse;
 mod notes;
 pub(crate) mod prompt;
 mod recording;
@@ -14,8 +15,8 @@ pub(crate) mod widgets;
 use anyhow::{Context, Result, ensure};
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -52,6 +53,7 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
     // Separate from the rest because legacy Windows consoles reject it.
     let _ = execute!(io::stdout(), DisableBracketedPaste);
+    let _ = execute!(io::stdout(), DisableMouseCapture);
     let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
 }
 
@@ -61,6 +63,8 @@ struct Workspace {
     features: Vec<Box<dyn Feature>>,
     selected: usize,
     exit: bool,
+    tabs: mouse::ListHit,
+    body: Rect,
 }
 
 impl Workspace {
@@ -69,6 +73,8 @@ impl Workspace {
             features,
             selected: 0,
             exit: false,
+            tabs: mouse::ListHit::default(),
+            body: Rect::ZERO,
         }
     }
 
@@ -142,6 +148,17 @@ impl Workspace {
                 }
             }
             Event::Paste(text) => self.active_mut().paste(&text),
+            Event::Mouse(event) => {
+                if let Some(position) = mouse::left_click(event) {
+                    if let Some(index) = self.tabs.item_at(position) {
+                        if !self.active().has_modal() && index != self.selected {
+                            self.select(index);
+                        }
+                    } else if self.body.contains(position) {
+                        self.active_mut().click(position)?;
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -209,6 +226,7 @@ fn run_on(
     // Without this, every line break in a paste would act as Enter. Legacy
     // Windows consoles do not support it.
     let _ = execute!(io::stdout(), EnableBracketedPaste);
+    let _ = execute!(io::stdout(), EnableMouseCapture);
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     loop {
         workspace.tick()?;
@@ -228,6 +246,8 @@ fn run_on(
 
 /// Lay out the whole workspace: header bar, active feature, and footer.
 fn draw(frame: &mut Frame, workspace: &mut Workspace) {
+    workspace.tabs.clear();
+    workspace.body = Rect::ZERO;
     let area = frame.area();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         draw_too_small(frame, area);
@@ -246,13 +266,13 @@ fn draw(frame: &mut Frame, workspace: &mut Workspace) {
     ])
     .areas(area);
     draw_header(frame, header, workspace);
-    workspace
-        .active_mut()
-        .draw(frame, body.inner(Margin::new(2, 0)));
+    workspace.body = body.inner(Margin::new(2, 0));
+    let body = workspace.body;
+    workspace.active_mut().draw(frame, body);
     draw_footer(frame, footer, workspace.active());
 }
 
-fn draw_header(frame: &mut Frame, area: Rect, workspace: &Workspace) {
+fn draw_header(frame: &mut Frame, area: Rect, workspace: &mut Workspace) {
     let theme = theme();
     let block = Block::new()
         .borders(Borders::BOTTOM)
@@ -261,15 +281,25 @@ fn draw_header(frame: &mut Frame, area: Rect, workspace: &Workspace) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let mut spans = vec![Span::styled(" sensei ", theme.brand()), Span::raw("   ")];
+    let mut column = inner.x + spans.iter().map(|span| span.width() as u16).sum::<u16>();
     for (index, feature) in workspace.features.iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled("  ·  ", theme.muted()));
+            let divider = Span::styled("  ·  ", theme.muted());
+            column += divider.width() as u16;
+            spans.push(divider);
         }
-        spans.push(if index == workspace.selected {
+        let tab = if index == workspace.selected {
             Span::styled(feature.title(), theme.title())
         } else {
             Span::styled(feature.title(), theme.muted())
-        });
+        };
+        let width = tab.width() as u16;
+        workspace.tabs.push(
+            Rect::new(column, inner.y, width, 1).intersection(inner),
+            index,
+        );
+        column += width;
+        spans.push(tab);
     }
     let tabs = Line::from(spans);
     let used = (tabs.width() as u16).saturating_add(2).min(inner.width);
@@ -372,7 +402,7 @@ fn draw_too_small(frame: &mut Frame, area: Rect) {
 mod tests {
     use super::*;
     use crate::catalog::Catalog;
-    use crossterm::event::KeyEvent;
+    use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::backend::TestBackend;
     use std::{
         cell::{Cell, RefCell},
@@ -492,6 +522,42 @@ mod tests {
         press(&mut workspace, KeyCode::BackTab);
         press(&mut workspace, KeyCode::Char('q'));
         assert!(workspace.exit);
+    }
+
+    #[test]
+    fn clicking_a_tab_respects_dialogs_and_hidden_layouts() {
+        let (_dir, tab) = recording();
+        let mut workspace = Workspace::new(vec![Box::new(tab), Box::<Stub>::default()]);
+        let click_stub = |workspace: &mut Workspace, kind| {
+            workspace
+                .event(Event::Mouse(MouseEvent {
+                    kind,
+                    column: 27,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }))
+                .unwrap();
+        };
+        let left = MouseEventKind::Down(MouseButton::Left);
+
+        press(&mut workspace, KeyCode::Char('i'));
+        screen(&mut workspace, 100, 30);
+        click_stub(&mut workspace, left);
+        assert_eq!(workspace.selected, 0);
+        assert!(workspace.active().has_modal());
+
+        press(&mut workspace, KeyCode::Esc);
+        screen(&mut workspace, 100, 30);
+        click_stub(&mut workspace, MouseEventKind::Down(MouseButton::Right));
+        assert_eq!(workspace.selected, 0);
+
+        screen(&mut workspace, MIN_WIDTH - 1, MIN_HEIGHT);
+        click_stub(&mut workspace, left);
+        assert_eq!(workspace.selected, 0);
+
+        screen(&mut workspace, 100, 30);
+        click_stub(&mut workspace, left);
+        assert_eq!(workspace.selected, 1);
     }
 
     #[test]

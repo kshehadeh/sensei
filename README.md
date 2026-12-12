@@ -112,6 +112,9 @@ Colors follow your terminal palette and are never the only signal: every state
 also has a symbol or label. Set `NO_COLOR=1` (or use `TERM=dumb`) for a
 monochrome theme that uses bold, dim, and reverse video instead.
 
+In terminals with mouse support, left-click a feature tab to switch to it or
+left-click a list item to select it. In a picker, press Enter to confirm the selection.
+
 | Key | Action |
 | --- | --- |
 | ? | Show all keyboard shortcuts |

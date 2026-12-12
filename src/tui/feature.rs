@@ -28,6 +28,9 @@ pub trait Feature {
     fn activate(&mut self) {}
     fn tick(&mut self) -> Result<()>;
     fn key(&mut self, key: KeyEvent) -> Result<()>;
+    fn click(&mut self, _position: Position) -> Result<()> {
+        Ok(())
+    }
     /// Insert pasted text into the focused field, if there is one.
     fn paste(&mut self, _text: &str) {}
     /// While a dialog is open it receives every key, including Tab.

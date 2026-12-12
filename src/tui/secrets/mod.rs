@@ -191,6 +191,7 @@ pub struct SecretsTab {
     filtering: bool,
     rows: Vec<Row>,
     selected: ListState,
+    list_hit: super::mouse::ListHit,
     scroll: u16,
     modal: Option<Modal>,
     running: Option<Running>,
@@ -262,6 +263,7 @@ impl SecretsTab {
             filtering: false,
             rows: vec![],
             selected: ListState::default(),
+            list_hit: Default::default(),
             scroll: 0,
             modal: None,
             running: None,
@@ -1014,10 +1016,12 @@ impl SecretsTab {
                 }
             })
             .collect();
-        frame.render_stateful_widget(
-            List::new(rows).highlight_spacing(HighlightSpacing::Never),
+        self.list_hit.render(
+            frame,
             list,
             &mut self.selected,
+            List::default().highlight_spacing(HighlightSpacing::Never),
+            rows,
         );
     }
 
@@ -1112,7 +1116,7 @@ impl SecretsTab {
             None => {}
             Some(Modal::Edit(dialog)) => {
                 let deletion = self.vault.as_ref().map_or("", |vault| vault.deletion);
-                dialog.draw(frame, area, deletion);
+                dialog.draw(frame, area, deletion, &mut self.list_hit);
             }
             Some(Modal::Guidance { agent, text, .. }) => {
                 let count = self.marks.len();
@@ -1170,11 +1174,13 @@ impl SecretsTab {
             Some(Modal::Group(index)) => {
                 let inner = widgets::dialog(frame, area, "View", (40, 7), None);
                 let names = Grouping::ALL.map(|(_, name)| name.to_string());
+                self.list_hit.single_lines(inner, names.len());
                 frame.render_widget(Paragraph::new(choices(&names, *index)), inner);
             }
             Some(Modal::Sort { index, descending }) => {
                 let inner = widgets::dialog(frame, area, "Sort", (40, 10), None);
                 let names = Sort::ALL.map(|(_, name)| name.to_string());
+                self.list_hit.single_lines(inner, names.len());
                 let mut lines = choices(&names, *index);
                 lines.push(Line::default());
                 lines.push(field(
@@ -1201,7 +1207,16 @@ impl SecretsTab {
                 let name = truncate(&printable(&detail.item.title), usize::from(title.width));
                 frame.render_widget(Paragraph::new(name).style(theme.muted()), title);
                 let mut state = ListState::default().with_selected(Some(*index));
-                frame.render_stateful_widget(List::new(choices(&names, *index)), list, &mut state);
+                self.list_hit.render(
+                    frame,
+                    list,
+                    &mut state,
+                    List::default(),
+                    choices(&names, *index)
+                        .into_iter()
+                        .map(ListItem::new)
+                        .collect(),
+                );
             }
             Some(Modal::Destination {
                 content,
@@ -1395,6 +1410,31 @@ impl Feature for SecretsTab {
         Ok(())
     }
 
+    fn click(&mut self, position: Position) -> Result<()> {
+        let hit = self.list_hit.item_at(position);
+        match &mut self.modal {
+            Some(Modal::Edit(dialog)) => dialog.click(position, hit),
+            Some(Modal::Review(review)) => review.click(position),
+            Some(Modal::Group(index) | Modal::Sort { index, .. } | Modal::Field { index, .. }) => {
+                if let Some(row) = hit {
+                    *index = row;
+                }
+            }
+            None => {
+                if let Some(index) = hit {
+                    if matches!(self.rows.get(index), Some(Row::Item { .. }))
+                        && self.selected.selected() != Some(index)
+                    {
+                        self.selected.select(Some(index));
+                        self.scroll = 0;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn paste(&mut self, text: &str) {
         self.modal = match self.modal.take() {
             Some(Modal::Edit(dialog)) => Some(Modal::Edit(dialog.paste(text))),
@@ -1534,6 +1574,7 @@ impl Feature for SecretsTab {
     }
 
     fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        self.list_hit.clear();
         if area.width < 20 || area.height < 6 {
             return;
         }
@@ -1576,7 +1617,10 @@ impl Feature for SecretsTab {
         {
             widgets::toast(frame, area, notice);
         }
-        self.draw_modal(frame, area);
+        if self.modal.is_some() {
+            self.list_hit.clear();
+            self.draw_modal(frame, area);
+        }
     }
 
     fn take_quit_request(&mut self) -> bool {

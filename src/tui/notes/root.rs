@@ -1,4 +1,5 @@
 use super::{notion::RootPage, theme, widgets};
+use crate::tui::mouse::ListHit;
 use crossterm::event::KeyCode;
 use ratatui::{
     prelude::*,
@@ -9,6 +10,7 @@ use ratatui::{
 pub(super) struct RootPicker {
     pages: Vec<RootPage>,
     selected: ListState,
+    list_hit: ListHit,
     pub(super) error: Option<String>,
 }
 
@@ -37,7 +39,14 @@ impl RootPicker {
         self.selected.select(Some(next));
     }
 
+    pub(super) fn click(&mut self, position: Position) {
+        if let Some(index) = self.list_hit.item_at(position) {
+            self.selected.select(Some(index));
+        }
+    }
+
     pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect, working: Option<&str>) {
+        self.list_hit.clear();
         let theme = theme();
         let inner = widgets::dialog(
             frame,
@@ -81,12 +90,14 @@ impl RootPicker {
             let items = self.pages.iter().map(|page| {
                 ListItem::new(widgets::truncate(&widgets::printable(&page.title), columns))
             });
-            frame.render_stateful_widget(
-                List::new(items)
-                    .highlight_symbol("› ")
-                    .highlight_style(theme.selected()),
+            self.list_hit.render(
+                frame,
                 list,
                 &mut self.selected,
+                List::default()
+                    .highlight_symbol("› ")
+                    .highlight_style(theme.selected()),
+                items.collect(),
             );
         }
     }

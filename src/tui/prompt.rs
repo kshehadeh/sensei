@@ -4,6 +4,7 @@
 
 use super::{
     editor::TextField,
+    mouse::{ListHit, left_click},
     theme::theme,
     widgets::{self, Hint, heading, printable, truncate},
 };
@@ -11,8 +12,8 @@ use crate::process::Cancelled;
 use anyhow::Result;
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -21,7 +22,7 @@ use ratatui::{
     TerminalOptions, Viewport,
     backend::ClearType,
     prelude::*,
-    widgets::{Block, Borders, List, ListState, Padding, Paragraph, Wrap},
+    widgets::{Block, Borders, List, ListItem, ListState, Padding, Paragraph, Wrap},
 };
 use std::io::{self, IsTerminal};
 use zeroize::Zeroizing;
@@ -197,6 +198,10 @@ trait Prompt {
     fn paste(&mut self, text: &str);
     fn draw(&mut self, frame: &mut Frame, area: Rect);
     fn hints(&self) -> Vec<Hint>;
+    fn captures_mouse(&self) -> bool {
+        false
+    }
+    fn click(&mut self, _position: Position) {}
     /// Whether `run` draws the Sensei header and hint footer around it.
     fn framed(&self) -> bool {
         true
@@ -226,20 +231,30 @@ impl Prompt for FullScreen<'_> {
     }
 }
 
-struct Screen;
+struct Screen {
+    mouse: bool,
+}
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let _ = execute!(io::stderr(), DisableBracketedPaste);
+        if self.mouse {
+            let _ = execute!(io::stderr(), DisableMouseCapture);
+        }
         let _ = execute!(io::stderr(), LeaveAlternateScreen, crossterm::cursor::Show);
     }
 }
 
 fn run<P: Prompt>(prompt: &mut P) -> Result<P::Answer> {
-    let _screen = Screen;
+    let screen = Screen {
+        mouse: prompt.captures_mouse(),
+    };
     enable_raw_mode()?;
     execute!(io::stderr(), EnterAlternateScreen)?;
     let _ = execute!(io::stderr(), EnableBracketedPaste);
+    if screen.mouse {
+        let _ = execute!(io::stderr(), EnableMouseCapture);
+    }
     // Only the full screen is usable here: an inline view asks the terminal
     // for the cursor position by writing to stdout.
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))?;
@@ -263,6 +278,12 @@ fn handle<P: Prompt>(prompt: &mut P, event: Event) -> Result<Option<P::Answer>> 
         }
         Event::Paste(text) => {
             prompt.paste(&text);
+            Ok(None)
+        }
+        Event::Mouse(event) => {
+            if let Some(position) = left_click(event) {
+                prompt.click(position);
+            }
             Ok(None)
         }
         _ => Ok(None),
@@ -337,6 +358,7 @@ struct Picker<'a> {
     /// Indexes of the options that match the filter.
     shown: Vec<usize>,
     selected: ListState,
+    list_hit: ListHit,
 }
 
 impl<'a> Picker<'a> {
@@ -347,6 +369,7 @@ impl<'a> Picker<'a> {
             filter: TextField::default(),
             shown: vec![],
             selected: ListState::default(),
+            list_hit: ListHit::default(),
         };
         picker.refresh();
         picker
@@ -376,6 +399,16 @@ impl<'a> Picker<'a> {
 
 impl Prompt for Picker<'_> {
     type Answer = usize;
+
+    fn captures_mouse(&self) -> bool {
+        true
+    }
+
+    fn click(&mut self, position: Position) {
+        if let Some(index) = self.list_hit.item_at(position) {
+            self.selected.select(Some(index));
+        }
+    }
 
     fn key(&mut self, key: KeyEvent) -> Option<usize> {
         match key.code {
@@ -427,6 +460,7 @@ impl Prompt for Picker<'_> {
             head,
         );
         if self.shown.is_empty() {
+            self.list_hit.clear();
             frame.render_widget(
                 Paragraph::new("Nothing matches the filter.").style(theme.muted()),
                 list,
@@ -446,7 +480,9 @@ impl Prompt for Picker<'_> {
                 },
             ])
         });
-        frame.render_stateful_widget(List::new(rows), list, &mut self.selected);
+        let rows = rows.map(ListItem::new).collect();
+        self.list_hit
+            .render(frame, list, &mut self.selected, List::default(), rows);
     }
 
     fn hints(&self) -> Vec<Hint> {

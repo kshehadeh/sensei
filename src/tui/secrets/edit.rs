@@ -346,6 +346,18 @@ impl Edit {
         }
     }
 
+    pub fn click(&mut self, position: Position, hit: Option<usize>) {
+        match self {
+            Self::Add(selected) => {
+                if let Some(index) = hit {
+                    *selected = index;
+                }
+            }
+            Self::Source(draft) if draft.kind != tags::TYPE_TEXT => draft.picker.click(position),
+            _ => {}
+        }
+    }
+
     pub fn paste(self, text: &str) -> Self {
         match self {
             Self::Source(mut draft) if draft.kind == tags::TYPE_TEXT => {
@@ -427,7 +439,13 @@ impl Edit {
     }
 
     /// Draw the dialog. `deletion` explains what deleting means in this vault.
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, deletion: &str) {
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        deletion: &str,
+        list_hit: &mut crate::tui::mouse::ListHit,
+    ) {
         let theme = theme();
         let confirm = |frame: &mut Frame, title: &str, item: &Item, lines: Vec<String>| {
             let mut text = vec![
@@ -448,6 +466,11 @@ impl Edit {
                 let inner = widgets::dialog(frame, area, "Add to the vault", (60, 10), None);
                 let mut lines = vec![];
                 for (index, (_, name, about)) in KINDS.iter().enumerate() {
+                    list_hit.push(
+                        Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 2)
+                            .intersection(inner),
+                        index,
+                    );
                     let active = index == *selected;
                     lines.push(Line::from(vec![
                         Span::styled(

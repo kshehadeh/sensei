@@ -123,6 +123,7 @@ pub struct RecordingTab {
     catalog: Catalog,
     recordings: Vec<Recording>,
     selected: ListState,
+    list_hit: super::mouse::ListHit,
     metadata: Vec<(String, String)>,
     modal: Option<Modal>,
     session: Option<Session>,
@@ -198,6 +199,7 @@ impl RecordingTab {
             catalog,
             recordings: vec![],
             selected: ListState::default(),
+            list_hit: Default::default(),
             metadata: vec![],
             modal: None,
             session: None,
@@ -767,10 +769,12 @@ impl RecordingTab {
             .enumerate()
             .map(|(index, recording)| list_item(recording, Some(index) == selected, columns))
             .collect();
-        frame.render_stateful_widget(
-            List::new(items).highlight_spacing(HighlightSpacing::Never),
+        self.list_hit.render(
+            frame,
             list,
             &mut self.selected,
+            List::default().highlight_spacing(HighlightSpacing::Never),
+            items,
         );
     }
 
@@ -809,6 +813,7 @@ impl RecordingTab {
         area: Rect,
         modal: &mut Modal,
         speech_unavailable: Option<&str>,
+        list_hit: &mut super::mouse::ListHit,
     ) {
         let theme = theme();
         match modal {
@@ -829,6 +834,7 @@ impl RecordingTab {
                 ])
                 .areas(inner);
                 let mut lines = vec![];
+                let mut y = sources.y;
                 for (position, (source, label, description)) in SOURCES.iter().enumerate() {
                     let active = position == *index && !*name_focus;
                     let unavailable = source.mic() && *mic == Mic::Missing;
@@ -841,7 +847,7 @@ impl RecordingTab {
                         }
                         _ => Span::styled(format!("    {description}"), theme.muted()),
                     };
-                    lines.push(Line::from(vec![
+                    let mut option = vec![Line::from(vec![
                         Span::styled(
                             if active { "● " } else { "○ " },
                             if active {
@@ -859,10 +865,22 @@ impl RecordingTab {
                                 (false, false) => Style::new(),
                             },
                         ),
-                    ]));
+                    ])];
                     if !compact {
-                        lines.push(Line::from(description));
+                        option.push(Line::from(description));
+                    }
+                    let height = Paragraph::new(option.clone())
+                        .wrap(Wrap { trim: false })
+                        .line_count(sources.width) as u16;
+                    list_hit.push(
+                        Rect::new(sources.x, y, sources.width, height).intersection(sources),
+                        position,
+                    );
+                    y = y.saturating_add(height);
+                    lines.extend(option);
+                    if !compact {
                         lines.push(Line::default());
+                        y = y.saturating_add(1);
                     }
                 }
                 frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), sources);
@@ -1167,6 +1185,27 @@ impl Feature for RecordingTab {
         Ok(())
     }
 
+    fn click(&mut self, position: Position) -> Result<()> {
+        if let Some(index) = self.list_hit.item_at(position) {
+            match &mut self.modal {
+                Some(Modal::Source {
+                    index: source,
+                    name_focus,
+                    ..
+                }) => {
+                    *source = index;
+                    *name_focus = false;
+                }
+                None if self.selected.selected() != Some(index) => {
+                    self.selected.select(Some(index));
+                    self.load_metadata()?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn paste(&mut self, text: &str) {
         let field = match &mut self.modal {
             Some(Modal::Source {
@@ -1325,6 +1364,7 @@ impl Feature for RecordingTab {
     }
 
     fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        self.list_hit.clear();
         if area.width < 20 || area.height < 6 {
             return;
         }
@@ -1385,7 +1425,14 @@ impl Feature for RecordingTab {
             widgets::toast(frame, area, notice);
         }
         if let Some(modal) = &mut self.modal {
-            Self::draw_modal(frame, area, modal, self.speech_unavailable.as_deref());
+            self.list_hit.clear();
+            Self::draw_modal(
+                frame,
+                area,
+                modal,
+                self.speech_unavailable.as_deref(),
+                &mut self.list_hit,
+            );
         }
     }
 
@@ -1949,6 +1996,30 @@ mod tests {
         assert!(screen.contains("✗ missing"), "{screen}");
         assert!(screen.contains("METADATA  1"), "{screen}");
         assert!(screen.contains("project"), "{screen}");
+    }
+
+    #[test]
+    fn clicking_a_recording_updates_details_and_does_not_click_through_dialogs() {
+        let (dir, mut tab) = tab();
+        import(&mut tab, &dir.path().join("first.wav"));
+        let first = tab.current().unwrap().id;
+        tab.catalog.set_metadata(first, "project", "one").unwrap();
+        import(&mut tab, &dir.path().join("second.wav"));
+        let second = tab.current().unwrap().id;
+
+        // The second line of the second visible row belongs to the first WAV.
+        let position = Position::new(3, 6);
+        press(&mut tab, KeyCode::Char('i'));
+        snapshot(&mut tab, 120, 30);
+        tab.click(position).unwrap();
+        assert_eq!(tab.current().unwrap().id, second);
+        assert!(tab.has_modal());
+
+        press(&mut tab, KeyCode::Esc);
+        snapshot(&mut tab, 120, 30);
+        tab.click(position).unwrap();
+        assert_eq!(tab.current().unwrap().id, first);
+        assert_eq!(tab.metadata, vec![("project".into(), "one".into())]);
     }
 
     #[test]

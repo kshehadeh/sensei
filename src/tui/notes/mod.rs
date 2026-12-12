@@ -195,6 +195,7 @@ pub struct NotesTab {
     filter: TextField,
     filtering: bool,
     selected: ListState,
+    list_hit: super::mouse::ListHit,
     scroll: u16,
     modal: Option<Modal>,
     running: Option<Running>,
@@ -217,6 +218,7 @@ impl NotesTab {
             filter: TextField::default(),
             filtering: false,
             selected: ListState::default(),
+            list_hit: Default::default(),
             scroll: 0,
             modal: None,
             running: None,
@@ -393,7 +395,11 @@ impl NotesTab {
             value if value < 0 => current.saturating_sub(value.unsigned_abs()),
             value => current.saturating_add(value as usize).min(count - 1),
         };
-        self.selected.select(Some(next));
+        self.select_row(next);
+    }
+
+    fn select_row(&mut self, index: usize) {
+        self.selected.select(Some(index));
         self.scroll = 0;
     }
 
@@ -783,6 +789,21 @@ impl Feature for NotesTab {
         Ok(())
     }
 
+    fn click(&mut self, position: Position) -> Result<()> {
+        match &mut self.modal {
+            Some(Modal::Root(picker)) => picker.click(position),
+            None => {
+                if let Some(index) = self.list_hit.item_at(position) {
+                    if self.selected.selected() != Some(index) {
+                        self.select_row(index);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn paste(&mut self, text: &str) {
         match self.modal.take() {
             Some(Modal::Draft(mut draft)) => {
@@ -908,6 +929,7 @@ impl Feature for NotesTab {
     }
 
     fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        self.list_hit.clear();
         if self.modal.is_some() {
             self.draw_body(frame, area);
             self.draw_modal(frame, area);
@@ -1120,10 +1142,12 @@ impl NotesTab {
                     .map(|note| note_row(note, Some(row) == selected, columns))
             })
             .collect();
-        frame.render_stateful_widget(
-            List::new(rows).highlight_spacing(HighlightSpacing::Never),
+        self.list_hit.render(
+            frame,
             list,
             &mut self.selected,
+            List::default().highlight_spacing(HighlightSpacing::Never),
+            rows,
         );
     }
 

@@ -2,13 +2,14 @@
 
 use crate::tui::{
     editor::TextField,
+    mouse::ListHit,
     theme::theme,
     widgets::{self, display_path, printable, truncate, truncate_start},
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     prelude::*,
-    widgets::{List, ListState, Paragraph},
+    widgets::{List, ListItem, ListState, Paragraph},
 };
 use std::{
     fs, io,
@@ -32,6 +33,7 @@ pub struct FilePicker {
     /// Positions of the entries that match the filter.
     shown: Vec<usize>,
     selected: ListState,
+    list_hit: ListHit,
     problem: Option<String>,
 }
 
@@ -44,6 +46,7 @@ impl FilePicker {
             filter: TextField::default(),
             shown: vec![],
             selected: ListState::default(),
+            list_hit: ListHit::default(),
             problem: None,
         };
         picker.open(&folder, None);
@@ -170,6 +173,12 @@ impl FilePicker {
         None
     }
 
+    pub fn click(&mut self, position: Position) {
+        if let Some(index) = self.list_hit.item_at(position) {
+            self.selected.select(Some(index));
+        }
+    }
+
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
         let theme = theme();
         let [folder, filter, _, list, problem] = Layout::vertical([
@@ -212,7 +221,9 @@ impl FilePicker {
                 Span::styled(name, style),
             ])
         });
-        frame.render_stateful_widget(List::new(rows), list, &mut self.selected);
+        let rows = rows.map(ListItem::new).collect();
+        self.list_hit
+            .render(frame, list, &mut self.selected, List::default(), rows);
         if let Some(text) = &self.problem {
             let text = truncate(&format!("! {}", printable(text)), columns);
             frame.render_widget(Paragraph::new(text).style(theme.warning()), problem);

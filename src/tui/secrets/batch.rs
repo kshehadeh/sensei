@@ -3,6 +3,7 @@
 use crate::{
     secrets::rename::{Proposal, Suggestions},
     tui::{
+        mouse::ListHit,
         theme::theme,
         widgets::{self, Hint, pad, printable, truncate, width},
     },
@@ -10,12 +11,13 @@ use crate::{
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     prelude::*,
-    widgets::{List, ListState, Paragraph},
+    widgets::{List, ListItem, ListState, Paragraph},
 };
 
 pub struct Review {
     suggestions: Suggestions,
     selected: ListState,
+    list_hit: ListHit,
     problem: bool,
 }
 
@@ -31,6 +33,7 @@ impl Review {
         (!suggestions.proposals.is_empty()).then(|| Self {
             suggestions,
             selected: ListState::default().with_selected(Some(0)),
+            list_hit: ListHit::default(),
             problem: false,
         })
     }
@@ -84,6 +87,13 @@ impl Review {
             ],
             vec![("esc", "cancel")],
         )
+    }
+
+    pub fn click(&mut self, position: Position) {
+        if let Some(index) = self.list_hit.item_at(position) {
+            self.selected.select(Some(index));
+            self.problem = false;
+        }
     }
 
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
@@ -144,7 +154,7 @@ impl Review {
                 Span::styled(to, style),
             ])
         });
-        let rows: Vec<Line> = rows.collect();
+        let rows = rows.map(ListItem::new).collect();
         let current = &proposals[self.selected.selected().unwrap_or(0)];
         let full = usize::from(detail.width);
         let lines = vec![
@@ -162,7 +172,8 @@ impl Review {
             },
         ];
         frame.render_widget(Paragraph::new(lines), detail);
-        frame.render_stateful_widget(List::new(rows), list, &mut self.selected);
+        self.list_hit
+            .render(frame, list, &mut self.selected, List::default(), rows);
     }
 }
 
