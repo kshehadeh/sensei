@@ -191,6 +191,23 @@ it. Existing catalog entries and files stay in place; use `i` to import an
 uncataloged WAV from another folder. The CLI `--output` flag still overrides
 the destination for an individual recording.
 
+### Stop when nobody is talking
+
+New CLI and workspace recordings save and stop after 10 consecutive minutes
+without detected speech. Speech on any selected source resets the timer, which
+starts when capture starts. Detection runs locally without live transcription.
+
+To change the default, add this to `~/.config/sensei/config.toml` (or the file
+selected by `SENSEI_CONFIG`):
+
+```toml
+recording_idle_timeout = "15m" # use "off" to disable
+```
+
+For one CLI recording, use `sensei record --idle-timeout 15m` or
+`sensei record --idle-timeout off`. A duration limit or manual stop can still
+end a recording sooner.
+
 ### Recording catalog
 
 Sensei keeps its catalog at **`~/.config/sensei/sensei.db`**. Bundled SQLCipher

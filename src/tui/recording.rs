@@ -378,6 +378,18 @@ impl RecordingTab {
                     capture.elapsed = elapsed;
                 }
             }
+            Event::IdleTimeoutReached(timeout) => {
+                if let Some(capture) = &mut self.capture {
+                    capture.phase = Phase::Stopping;
+                }
+                self.append(
+                    Tone::Info,
+                    &format!(
+                        "Auto-stopped after {} without detected speech",
+                        short_clock(timeout.as_secs_f64())
+                    ),
+                );
+            }
             Event::Saved {
                 path,
                 elapsed,
@@ -458,6 +470,7 @@ impl RecordingTab {
             output: None,
             input_device: None,
             duration: None,
+            idle_timeout: None,
             overwrite: false,
             name: Some(name),
             live_transcription,

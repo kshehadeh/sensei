@@ -2,11 +2,13 @@ use crate::{
     audio::{Mixer, Packet, RATE, Track, TrackConverter, pcm16},
     backend::{self, Capture},
     catalog::Catalog,
-    cli::{RecordArgs, Source},
+    cli::{IdleTimeout, RecordArgs, Source, parse_idle_timeout},
     output::Output,
+    paths::{config_path, read_config},
     transcription::Live,
 };
 use anyhow::{Context, Result, bail};
+use speech::SpeechTimeout;
 use std::{
     io::{BufWriter, IsTerminal, Write},
     path::PathBuf,
@@ -17,6 +19,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+mod speech;
 
 const MAX_DURATION: Duration = Duration::from_secs(6 * 3600);
 const LOOKAHEAD: Duration = Duration::from_millis(500);
@@ -29,6 +33,7 @@ pub enum Event {
         limit: Duration,
     },
     Progress(Duration),
+    IdleTimeoutReached(Duration),
     Saved {
         path: PathBuf,
         elapsed: Duration,
@@ -71,6 +76,12 @@ pub fn record(args: RecordArgs) -> Result<()> {
             );
             let _ = std::io::stderr().flush();
         }
+        Event::IdleTimeoutReached(timeout) => {
+            eprintln!(
+                "Auto-stopped after {}s without detected speech.",
+                timeout.as_secs()
+            );
+        }
         Event::Saved {
             path,
             elapsed,
@@ -94,7 +105,13 @@ pub fn record(args: RecordArgs) -> Result<()> {
     })
 }
 
-pub fn run(args: RecordArgs, stop: Arc<AtomicBool>, emit: impl FnMut(Event)) -> Result<()> {
+pub fn run(mut args: RecordArgs, stop: Arc<AtomicBool>, emit: impl FnMut(Event)) -> Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if args.idle_timeout.is_none() {
+        args.idle_timeout = Some(configured_idle_timeout(&config_path()?)?);
+    }
     let name = args.name.clone();
     run_with(
         args,
@@ -108,6 +125,24 @@ pub fn run(args: RecordArgs, stop: Arc<AtomicBool>, emit: impl FnMut(Event)) -> 
             Ok((catalog, id))
         },
     )
+}
+
+fn configured_idle_timeout(path: &std::path::Path) -> Result<IdleTimeout> {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        recording_idle_timeout: Option<String>,
+    }
+
+    let Some(value) = read_config::<Config>(path)?.and_then(|config| config.recording_idle_timeout)
+    else {
+        return Ok(IdleTimeout::default());
+    };
+    parse_idle_timeout(&value).map_err(|error| {
+        anyhow::anyhow!(
+            "Invalid recording_idle_timeout in {}: {error}",
+            path.display()
+        )
+    })
 }
 
 trait CaptureStream {
@@ -191,6 +226,10 @@ fn run_with<C: CaptureStream>(
     let mut mixer = Mixer::new(origin, args.source == Source::Both);
     let mut system = TrackConverter::default();
     let mut mic = TrackConverter::default();
+    let mut speech = match args.idle_timeout.unwrap_or_default() {
+        IdleTimeout::After(timeout) => Some(SpeechTimeout::new(timeout, origin, args.source)),
+        IdleTimeout::Off => None,
+    };
     let mut mic_seen = None;
     let mut system_seen = false;
     let mut last_status = Instant::now();
@@ -202,6 +241,7 @@ fn run_with<C: CaptureStream>(
         limit: duration,
     });
 
+    let mut idle_stop = None;
     let recording: Result<()> = (|| {
         while !stop.load(Ordering::Relaxed) && started.elapsed() < duration {
             if let Some(error) = failure.lock().unwrap_or_else(|p| p.into_inner()).clone() {
@@ -218,7 +258,7 @@ fn run_with<C: CaptureStream>(
                     } else {
                         system_seen = true;
                     }
-                    process(packet, &mut system, &mut mic, &mut mixer)?;
+                    process(packet, &mut system, &mut mic, &mut mixer, speech.as_mut())?;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -235,8 +275,17 @@ fn run_with<C: CaptureStream>(
                 );
             }
             let elapsed = started.elapsed().min(duration);
-            let ready = elapsed.saturating_sub(LOOKAHEAD).as_secs_f64();
-            write_until(&mut writer, &mut mixer, (ready * RATE as f64) as u64)?;
+            let ready = elapsed.saturating_sub(LOOKAHEAD);
+            // Allow recently captured audio to reach the detector before deciding.
+            if let Some(timeout) = speech.as_ref().and_then(|speech| speech.expired(ready)) {
+                idle_stop = Some(timeout);
+                break;
+            }
+            write_until(
+                &mut writer,
+                &mut mixer,
+                (ready.as_secs_f64() * f64::from(RATE)) as u64,
+            )?;
             if let Some(feed) = &live
                 && mixer.cursor() - last_publish >= u64::from(RATE / 5)
             {
@@ -275,7 +324,7 @@ fn run_with<C: CaptureStream>(
             } else {
                 system_seen = true;
             }
-            process(packet, &mut system, &mut mic, &mut mixer)?;
+            process(packet, &mut system, &mut mic, &mut mixer, None)?;
         }
         for converter in [&mut system, &mut mic] {
             if let Some((timestamp, samples)) = converter.finish()? {
@@ -314,6 +363,9 @@ fn run_with<C: CaptureStream>(
         elapsed,
         partial,
     });
+    if let Some(timeout) = idle_stop {
+        emit(Event::IdleTimeoutReached(timeout));
+    }
     match catalog(&path, recorded_at, args.source, partial) {
         Ok((mut catalog, id)) => {
             if let Some(live) = live {
@@ -349,13 +401,19 @@ fn process(
     system: &mut TrackConverter,
     mic: &mut TrackConverter,
     mixer: &mut Mixer,
+    speech: Option<&mut SpeechTimeout>,
 ) -> Result<()> {
-    let converter = match packet.track {
+    let track = packet.track;
+    let converter = match track {
         Track::System => system,
         Track::Mic => mic,
     };
     let (timestamp, samples) = converter.process(packet)?;
-    mixer.push(timestamp, &samples)
+    mixer.push(timestamp, &samples)?;
+    if let Some(speech) = speech {
+        speech.observe(track, timestamp, &samples);
+    }
+    Ok(())
 }
 
 fn write_frames<W: Write + std::io::Seek>(
@@ -409,10 +467,72 @@ mod tests {
             output: Some(path.into()),
             input_device: None,
             duration: Some(Duration::from_millis(25)),
+            idle_timeout: None,
             overwrite: false,
             name: None,
             live_transcription: false,
         }
+    }
+
+    #[test]
+    fn recording_idle_timeout_config_defaults_can_be_changed_and_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let default = IdleTimeout::After(Duration::from_secs(600));
+        assert_eq!(configured_idle_timeout(&path).unwrap(), default);
+        for (config, expected) in [
+            ("recordings_dir = 'old config'", default),
+            (
+                "recording_idle_timeout = '15m'",
+                IdleTimeout::After(Duration::from_secs(900)),
+            ),
+            ("recording_idle_timeout = 'off'", IdleTimeout::Off),
+        ] {
+            std::fs::write(&path, config).unwrap();
+            assert_eq!(configured_idle_timeout(&path).unwrap(), expected);
+        }
+        std::fs::write(&path, "recording_idle_timeout = '0s'").unwrap();
+        assert!(configured_idle_timeout(&path).is_err());
+    }
+
+    #[test]
+    fn idle_stop_saves_and_catalogs_a_complete_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sensei.db");
+        let path = dir.path().join("quiet.wav");
+        let mut args = args(&path);
+        let timeout = Duration::from_millis(100);
+        args.idle_timeout = Some(IdleTimeout::After(timeout));
+        args.duration = Some(Duration::from_secs(5));
+        let mut idle_stopped = false;
+        run_with(
+            args,
+            Arc::new(AtomicBool::new(false)),
+            |event| {
+                if let Event::IdleTimeoutReached(actual) = event {
+                    assert_eq!(actual, timeout);
+                    idle_stopped = true;
+                }
+            },
+            |_, _, tx, _| {
+                Ok(Fixture {
+                    _sender: tx,
+                    fail_stop: false,
+                })
+            },
+            |path, date, source, partial| {
+                let mut catalog = Catalog::open_for_tests(&db)?;
+                let id = catalog.captured(path, date, &source.to_string(), partial, None)?;
+                Ok((catalog, id))
+            },
+        )
+        .unwrap();
+        assert!(idle_stopped);
+        assert!(hound::WavReader::open(path).unwrap().duration() >= RATE / 10);
+        assert_eq!(
+            Catalog::open_for_tests(&db).unwrap().list().unwrap()[0].status,
+            "complete"
+        );
     }
 
     #[test]

@@ -111,12 +111,37 @@ pub struct RecordArgs {
     /// Stop after a duration, such as 30s, 5m, 1h, or 1m30s
     #[arg(long, value_parser = parse_duration)]
     pub duration: Option<Duration>,
+    /// Stop after this long without speech, e.g. 10m, or use off (default: 10m, configurable)
+    #[arg(long, value_parser = parse_idle_timeout)]
+    pub idle_timeout: Option<IdleTimeout>,
     /// Replace an existing output only after a recording has been finalized
     #[arg(long)]
     pub overwrite: bool,
     /// Show live transcription and save it with the recording when Apple Speech is available
     #[arg(long)]
     pub live_transcription: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleTimeout {
+    After(Duration),
+    Off,
+}
+
+impl Default for IdleTimeout {
+    fn default() -> Self {
+        Self::After(Duration::from_secs(10 * 60))
+    }
+}
+
+pub(crate) fn parse_idle_timeout(value: &str) -> Result<IdleTimeout, String> {
+    if value == "off" {
+        Ok(IdleTimeout::Off)
+    } else {
+        parse_duration(value)
+            .map(IdleTimeout::After)
+            .map_err(|error| format!("{error}, or use off"))
+    }
 }
 
 /// A failure the command has already explained, so only the exit code is left.
@@ -192,6 +217,8 @@ mod tests {
             "test",
             "--duration",
             "5m",
+            "--idle-timeout",
+            "off",
             "--output",
             "custom.wav",
             "--overwrite",
@@ -206,6 +233,7 @@ mod tests {
         assert_eq!(args.source, Source::Mic);
         assert_eq!(args.input_device.as_deref(), Some("test"));
         assert_eq!(args.duration.unwrap().as_secs(), 300);
+        assert_eq!(args.idle_timeout, Some(IdleTimeout::Off));
         assert_eq!(args.output.unwrap(), PathBuf::from("custom.wav"));
         assert!(args.overwrite);
         assert_eq!(args.name.as_deref(), Some("Standup"));
@@ -247,6 +275,7 @@ mod tests {
         assert_eq!(args.source, Source::Both);
         assert!(!args.live_transcription);
         assert!(args.output.is_none());
+        assert!(args.idle_timeout.is_none());
         assert!(!args.overwrite);
         assert!(Cli::try_parse_from(["sensei", "record", "--source", "video"]).is_err());
         assert!(Cli::try_parse_from(["sensei", "record", "--duration", "0s"]).is_err());

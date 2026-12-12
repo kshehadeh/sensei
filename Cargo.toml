@@ -32,6 +32,7 @@ unicode-segmentation = "1"
 ureq = { version = "3.6", default-features = false, features = ["rustls-webpki-roots", "rustls-no-provider"] }
 zeroize = "1"
 zip = { version = "7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+webrtc-vad = "0.4"
 ab_glyph = { version = "0.2", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 

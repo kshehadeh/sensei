@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 const CONFIG_DIR: &str = ".config/sensei";
 
@@ -33,16 +36,8 @@ pub fn recordings_dir() -> Result<PathBuf> {
     let config_dir = home.join(CONFIG_DIR);
     let default = config_dir.join("recordings");
     let config_path = config_path()?;
-    let contents = match fs::read_to_string(&config_path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(default),
-        Err(error) => {
-            return Err(error).with_context(|| format!("Cannot read {}", config_path.display()));
-        }
-    };
-    let config: Config = toml::from_str(&contents)
-        .with_context(|| format!("Cannot parse {}", config_path.display()))?;
-    let Some(path) = config.recordings_dir else {
+    let Some(path) = read_config::<Config>(&config_path)?.and_then(|config| config.recordings_dir)
+    else {
         return Ok(default);
     };
     ensure!(
@@ -51,4 +46,14 @@ pub fn recordings_dir() -> Result<PathBuf> {
         config_path.display()
     );
     Ok(home.join(path.strip_prefix("~").unwrap_or(&path)))
+}
+
+pub(crate) fn read_config<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match fs::read_to_string(path) {
+        Ok(contents) => toml::from_str(&contents)
+            .map(Some)
+            .with_context(|| format!("Cannot parse {}", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Cannot read {}", path.display())),
+    }
 }
