@@ -504,6 +504,9 @@ to `notes.json.imported`.
 Run `sensei notes` (or press Tab in the workspace) to browse the database. Notes
 are loaded when you first open the tab. The list shows titles only. The
 markdown is read when you open a note and forgotten when you close it.
+The reader and editor highlight Markdown syntax while keeping the original
+markup visible. Copying a note or using `sensei notes show` gives you the raw
+Markdown.
 
 | Key | Action |
 | --- | --- |

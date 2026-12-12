@@ -69,6 +69,9 @@ impl Theme {
     pub fn link(self) -> Style {
         self.accent().add_modifier(Modifier::UNDERLINED)
     }
+    pub fn code(self) -> Style {
+        self.fg(Color::Green)
+    }
     pub fn plain(self) -> bool {
         !self.color
     }

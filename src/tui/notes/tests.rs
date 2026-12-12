@@ -6,7 +6,7 @@ use crate::tui::feature::{Feature, QuitState};
 use anyhow::{Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 use std::{
     cell::RefCell,
     sync::{Arc, Mutex},
@@ -249,6 +249,43 @@ fn reading_shows_markdown_and_forgets_it_when_closed() {
     let shown = screen(&mut tab, 100, 28);
     assert!(!shown.contains("hello"), "{shown}");
     assert!(shown.contains("does not keep a copy"), "{shown}");
+}
+
+#[test]
+fn markdown_highlighting_updates_as_the_draft_is_edited() {
+    let (memory, mut tab) = loaded();
+    memory.lock().unwrap().bodies[1].1 = "# 世界\n\nhello".into();
+    let mut terminal = Terminal::new(TestBackend::new(50, 18)).unwrap();
+    let mut heading_is_bold = |tab: &mut NotesTab| {
+        terminal
+            .draw(|frame| tab.draw(frame, frame.area()))
+            .unwrap()
+            .buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "界")
+            .expect("note body is visible")
+            .modifier
+            .contains(Modifier::BOLD)
+    };
+
+    press(&mut tab, KeyCode::Enter);
+    settle(&mut tab);
+    assert!(heading_is_bold(&mut tab));
+
+    press(&mut tab, KeyCode::Char('e'));
+    assert!(heading_is_bold(&mut tab));
+    press(&mut tab, KeyCode::Up);
+    press(&mut tab, KeyCode::Up);
+    press(&mut tab, KeyCode::Home);
+    press(&mut tab, KeyCode::Delete);
+    assert!(!heading_is_bold(&mut tab));
+    tab.paste("#");
+    let Some(Modal::Draft(draft)) = &tab.modal else {
+        panic!("expected the editor");
+    };
+    assert_eq!(&*draft.body, "# 世界\n\nhello");
+    assert!(heading_is_bold(&mut tab));
 }
 
 #[test]

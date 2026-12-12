@@ -1,7 +1,8 @@
 //! The text behind every input field: what was typed and where the cursor is.
 
-use super::widgets::width;
+use super::widgets::{push_span, width};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{style::Style, text::Line};
 use std::ops::Deref;
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
@@ -232,8 +233,12 @@ impl TextField {
 
     /// The text as rows of at most `columns` cells, and the cursor's row and
     /// cell.
-    pub fn rows(&self, columns: usize) -> (Vec<String>, (usize, usize)) {
-        let mut rows = vec![String::new()];
+    pub fn rows(
+        &self,
+        columns: usize,
+        mut style_at: impl FnMut(usize) -> Style,
+    ) -> (Vec<Line<'static>>, (usize, usize)) {
+        let mut rows = vec![Line::default()];
         let mut used = 0;
         let mut cursor = (0, 0);
         for (index, grapheme) in self.text.grapheme_indices(true) {
@@ -243,17 +248,17 @@ impl TextField {
                 other => other,
             };
             if used + width(shown) > columns && used > 0 {
-                rows.push(String::new());
+                rows.push(Line::default());
                 used = 0;
             }
             if index == self.cursor {
                 cursor = (rows.len() - 1, used);
             }
             if grapheme == "\n" {
-                rows.push(String::new());
+                rows.push(Line::default());
                 used = 0;
             } else if let Some(row) = rows.last_mut() {
-                row.push_str(shown);
+                push_span(row, shown, style_at(index));
                 used += width(shown);
             }
         }
@@ -374,13 +379,17 @@ mod tests {
     #[test]
     fn rows_wrap_and_locate_the_cursor() {
         let mut field = TextField::from("项目ab\n\tx");
-        let (rows, cursor) = field.rows(5);
-        assert_eq!(rows, ["项目a", "b", "    x"]);
+        let plain = |_| Style::default();
+        let (rows, cursor) = field.rows(5, plain);
+        assert_eq!(rows, ["项目a", "b", "    x"].map(Line::raw));
         assert_eq!(cursor, (2, 5));
         press(&mut field, &[(KeyCode::Up, NONE), (KeyCode::Right, NONE)]);
         press(&mut field, &[(KeyCode::Left, NONE)]);
-        assert_eq!(field.rows(5).1, (0, 4));
-        assert_eq!(TextField::default().rows(5), (vec![String::new()], (0, 0)));
-        assert_eq!(TextField::from("a\n").rows(5).1, (1, 0));
+        assert_eq!(field.rows(5, plain).1, (0, 4));
+        assert_eq!(
+            TextField::default().rows(5, plain),
+            (vec![Line::default()], (0, 0))
+        );
+        assert_eq!(TextField::from("a\n").rows(5, plain).1, (1, 0));
     }
 }

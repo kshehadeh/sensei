@@ -15,6 +15,7 @@ dirs = "6"
 fs4 = "1"
 gethostname = "1"
 hound = "3.5"
+pulldown-cmark = { version = "0.13", default-features = false }
 ring = "0.17"
 samplerate = "0.2"
 tempfile = "3"

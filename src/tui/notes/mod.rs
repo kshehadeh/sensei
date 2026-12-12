@@ -22,7 +22,9 @@ use ratatui::{
 };
 use std::{sync::Arc, time::Instant};
 
+mod markdown;
 mod root;
+use markdown::Highlights;
 use root::RootPicker;
 
 #[cfg(feature = "screenshots")]
@@ -95,6 +97,7 @@ struct Existing {
 struct Draft {
     title: TextField,
     body: TextField,
+    highlights: Option<Highlights>,
     /// 0 is the title, 1 is the markdown.
     focus: usize,
     existing: Option<Existing>,
@@ -105,6 +108,7 @@ impl Draft {
         Self {
             title: TextField::default(),
             body: TextField::default(),
+            highlights: None,
             focus: 0,
             existing: None,
         }
@@ -114,6 +118,7 @@ impl Draft {
         Self {
             title: TextField::from(note.title.clone()),
             body: TextField::from(markdown.to_string()),
+            highlights: None,
             focus: 1,
             existing: Some(Existing {
                 id: note.id.clone(),
@@ -134,6 +139,7 @@ enum Modal {
     View {
         note: Summary,
         markdown: String,
+        highlights: Highlights,
         scroll: u16,
     },
 }
@@ -407,6 +413,7 @@ impl NotesTab {
                 } else {
                     Modal::View {
                         note,
+                        highlights: Highlights::new(&markdown, theme()),
                         markdown,
                         scroll: 0,
                     }
@@ -599,6 +606,7 @@ impl NotesTab {
 
     fn draft_key(&mut self, mut draft: Draft, key: KeyEvent) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let body_len = draft.body.len();
         match key.code {
             KeyCode::Esc => return,
             KeyCode::Tab | KeyCode::BackTab => {
@@ -615,6 +623,9 @@ impl NotesTab {
                 draft.title.key(key);
             }
             _ => draft.body.key_multiline(key),
+        }
+        if draft.body.len() != body_len {
+            draft.highlights = None;
         }
         self.modal = Some(Modal::Draft(draft));
     }
@@ -758,6 +769,8 @@ impl Feature for NotesTab {
                     draft.title.paste_line(text);
                 } else if let Err(error) = draft.body.paste_multiline(text) {
                     self.notify(Tone::Warning, error);
+                } else {
+                    draft.highlights = None;
                 }
                 self.modal = Some(Modal::Draft(draft));
             }
@@ -957,6 +970,7 @@ impl NotesTab {
             Modal::View {
                 note,
                 markdown,
+                highlights,
                 mut scroll,
             } => {
                 let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
@@ -981,6 +995,7 @@ impl NotesTab {
                 self.modal = Some(Modal::View {
                     note,
                     markdown,
+                    highlights,
                     scroll,
                 });
             }
@@ -1208,11 +1223,12 @@ impl NotesTab {
             Some(Modal::View {
                 note,
                 markdown,
+                highlights,
                 scroll,
             }) => {
                 let title = truncate(&note.title, 48);
                 let inner = widgets::dialog(frame, area, &title, fitted_area(area), None);
-                let lines = markdown_lines(markdown);
+                let lines = highlights.lines(markdown, theme);
                 widgets::scroll_lines(frame, area, inner, lines, scroll);
             }
             Some(Modal::Draft(draft)) => {
@@ -1243,13 +1259,16 @@ impl NotesTab {
                     "Name of the note",
                     draft.focus == 0,
                 );
+                let highlights = draft
+                    .highlights
+                    .get_or_insert_with(|| Highlights::new(&draft.body, theme));
                 widgets::text_area(
                     frame,
                     body_area,
                     "Markdown",
                     &draft.body,
                     "Write the note",
-                    false,
+                    widgets::TextAreaStyle::Highlighted(&mut highlights.styles()),
                     draft.focus == 1,
                 );
             }
@@ -1298,23 +1317,6 @@ fn detail_lines(note: &Summary, location: &str, columns: usize) -> Vec<Line<'sta
         theme.muted(),
     ));
     lines
-}
-
-fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
-    if markdown.is_empty() {
-        return vec![Line::styled("This note is empty.", theme().muted())];
-    }
-    markdown
-        .split('\n')
-        .map(|line| {
-            let shown: String = line
-                .replace('\t', "    ")
-                .chars()
-                .map(|ch| if ch.is_control() { ' ' } else { ch })
-                .collect();
-            Line::raw(shown)
-        })
-        .collect()
 }
 
 fn fitted(lines: &[Line], area: Rect) -> (u16, u16) {

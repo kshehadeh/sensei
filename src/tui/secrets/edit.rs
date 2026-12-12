@@ -486,7 +486,9 @@ impl Edit {
                     if draft.shown { "Text" } else { "Text (hidden)" },
                     &draft.text,
                     "Type or paste",
-                    !draft.shown,
+                    widgets::TextAreaStyle::Plain {
+                        masked: !draft.shown,
+                    },
                     true,
                 );
                 if let Some(text) = draft.problem {

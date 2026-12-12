@@ -539,7 +539,9 @@ impl Prompt for SecretInput {
             if self.shown { "Text" } else { "Text (hidden)" },
             &self.value,
             "Type or paste",
-            !self.shown,
+            widgets::TextAreaStyle::Plain {
+                masked: !self.shown,
+            },
             true,
         );
         if let Some(text) = self.problem {

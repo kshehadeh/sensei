@@ -370,6 +370,20 @@ pub fn dialog(
     inner
 }
 
+/// Append text without splitting adjacent graphemes of the same style into spans.
+pub fn push_span(line: &mut Line<'static>, text: &str, style: Style) {
+    if let Some(last) = line.spans.last_mut().filter(|last| last.style == style) {
+        last.content.to_mut().push_str(text);
+    } else {
+        line.spans.push(Span::styled(text.to_owned(), style));
+    }
+}
+
+pub enum TextAreaStyle<'a> {
+    Plain { masked: bool },
+    Highlighted(&'a mut dyn FnMut(usize) -> Style),
+}
+
 /// A labelled multi-line field that fills `area` and keeps the cursor in view.
 /// A masked field shows only that it has content, never its length.
 pub fn text_area(
@@ -378,7 +392,7 @@ pub fn text_area(
     label: &str,
     value: &TextField,
     placeholder: &str,
-    masked: bool,
+    style: TextAreaStyle<'_>,
     focused: bool,
 ) {
     const MASK: &str = "••••••••";
@@ -389,15 +403,18 @@ pub fn text_area(
             inner,
         );
         (vec![], (0, 0))
-    } else if masked {
-        (vec![MASK.to_string()], (0, width(MASK)))
     } else {
         // Leave a cell for the cursor after a full row.
-        value.rows(usize::from(inner.width.saturating_sub(1)).max(1))
+        let columns = usize::from(inner.width.saturating_sub(1)).max(1);
+        match style {
+            TextAreaStyle::Plain { masked: true } => (vec![Line::raw(MASK)], (0, width(MASK))),
+            TextAreaStyle::Plain { masked: false } => value.rows(columns, |_| Style::default()),
+            TextAreaStyle::Highlighted(style_at) => value.rows(columns, style_at),
+        }
     };
     let first = (row + 1).saturating_sub(usize::from(inner.height));
     if !rows.is_empty() {
-        let shown = rows.into_iter().skip(first).map(Line::raw);
+        let shown = rows.into_iter().skip(first);
         frame.render_widget(Paragraph::new(shown.collect::<Vec<_>>()), inner);
     }
     if focused {
@@ -597,7 +614,17 @@ mod tests {
             let value = &TextField::from(value);
             let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
             terminal
-                .draw(|frame| text_area(frame, frame.area(), "Text", value, "Empty", masked, true))
+                .draw(|frame| {
+                    text_area(
+                        frame,
+                        frame.area(),
+                        "Text",
+                        value,
+                        "Empty",
+                        TextAreaStyle::Plain { masked },
+                        true,
+                    )
+                })
                 .unwrap();
             terminal.backend().to_string()
         };
@@ -611,7 +638,15 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
                 .draw(|frame| {
-                    text_area(frame, frame.area(), "T", &"项目\tx".into(), "", false, true)
+                    text_area(
+                        frame,
+                        frame.area(),
+                        "T",
+                        &"项目\tx".into(),
+                        "",
+                        TextAreaStyle::Plain { masked: false },
+                        true,
+                    )
                 })
                 .unwrap();
         }
